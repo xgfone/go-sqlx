@@ -34,13 +34,18 @@ func softDeleteUpdater() Updater {
 	return Set("deleted_at", time.Now())
 }
 
+var (
+	condIsNotDeleted = Eq("deleted_at", nil)
+	condIsDeleted    = IsNotNull("deleted_at")
+)
+
 // NewOper creates an operation without registering a model binder.
 func NewOper[T any](name string) Oper[T] {
 	return Oper[T]{
 		Table: NewTable(name),
 
-		ActiveCondition:   Eq("deleted_at", nil),
-		DeletedCondition:  IsNotNull("deleted_at"),
+		ActiveCondition:   condIsNotDeleted,
+		DeletedCondition:  condIsDeleted,
 		SoftDeleteUpdater: softDeleteUpdater,
 	}
 }
