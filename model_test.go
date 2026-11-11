@@ -5,7 +5,7 @@ package sqlx
 
 import (
 	"database/sql/driver"
-	"encoding/json"
+	"encoding/json/v2"
 	"time"
 )
 

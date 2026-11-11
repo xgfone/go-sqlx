@@ -7,13 +7,15 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/xgfone/go-sqlx/dialect"
@@ -109,27 +111,25 @@ for line in sys.stdin:
 		return nil, err
 	}
 
-	decoder := json.NewDecoder(out)
-	decoder.UseNumber()
 	return &sqliteTestConn{
 		cmd: cmd,
 		in:  in,
 
-		encoder: json.NewEncoder(in),
-		decoder: decoder,
+		encoder: jsontext.NewEncoder(in),
+		decoder: jsontext.NewDecoder(out),
 	}, nil
 }
 
 type sqliteTestConn struct {
 	cmd     *exec.Cmd
 	in      io.WriteCloser
-	encoder *json.Encoder
-	decoder *json.Decoder
+	encoder *jsontext.Encoder
+	decoder *jsontext.Decoder
 }
 
 type sqliteTestResponse struct {
 	Columns []string
-	Rows    [][]any
+	Rows    [][]jsontext.Value
 	Changed int64
 	Last    int64
 	Error   string
@@ -146,10 +146,10 @@ func (c *sqliteTestConn) request(ctx context.Context, query string, args []drive
 		values[i] = arg.Value
 	}
 
-	if err := c.encoder.Encode(InsertStatement{SQL: query, Args: values}); err != nil {
+	if err := json.MarshalEncode(c.encoder, InsertStatement{SQL: query, Args: values}); err != nil {
 		return response, err
 	}
-	if err := c.decoder.Decode(&response); err != nil {
+	if err := json.UnmarshalDecode(c.decoder, &response); err != nil {
 		return response, err
 	}
 	if response.Error != "" {
@@ -210,7 +210,7 @@ func (t sqliteTestTx) Rollback() error {
 
 type sqliteTestRows struct {
 	columns []string
-	rows    [][]any
+	rows    [][]jsontext.Value
 }
 
 func (r *sqliteTestRows) Columns() []string { return r.columns }
@@ -221,14 +221,15 @@ func (r *sqliteTestRows) Next(dest []driver.Value) error {
 	}
 
 	for i, value := range r.rows[0] {
-		if n, ok := value.(json.Number); ok {
-			integer, err := n.Int64()
+		if value.Kind() == '0' {
+			integer, err := strconv.ParseInt(string(value), 10, 64)
 			if err != nil {
 				return fmt.Errorf("invalid SQLite test integer: %w", err)
 			}
-			value = integer
+			dest[i] = integer
+		} else if err := json.Unmarshal(value, &dest[i]); err != nil {
+			return err
 		}
-		dest[i] = value
 	}
 	r.rows = r.rows[1:]
 	return nil

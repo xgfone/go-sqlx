@@ -6,7 +6,7 @@ package sqltype
 import (
 	"bytes"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/v2"
 	"reflect"
 	"testing"
 )
@@ -28,7 +28,7 @@ func TestStringsTrimPreservesWriteAndJSONContracts(t *testing.T) {
 			t.Fatal(tc, wire, err)
 		}
 
-		encoded, err := json.Marshal(tc.value)
+		encoded, err := json.Marshal(tc.value, json.FormatNilSliceAsNull(true))
 		if err != nil || string(encoded) != tc.json {
 			t.Fatal(tc, string(encoded), err)
 		}

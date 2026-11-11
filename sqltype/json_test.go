@@ -5,7 +5,6 @@ package sqltype
 
 import (
 	"bytes"
-	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"reflect"
@@ -107,8 +106,8 @@ func TestJSONV2EncodingContracts(t *testing.T) {
 		{"custom-nil-map", jsonCustomMap(nil), `"custom"`},
 		{"custom-text", jsonCustomText("true"), `"true"`},
 		{"streaming-method-priority", jsonStreamingValue{}, `"streaming"`},
-		{"nil-raw", json.RawMessage(nil), "null"},
-		{"raw", json.RawMessage(`{"a":1}`), `{"a":1}`},
+		{"nil-raw", jsontext.Value(nil), "null"},
+		{"raw", jsontext.Value(`{"a":1}`), `{"a":1}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := EncodeJSON(tc.value)
@@ -117,7 +116,7 @@ func TestJSONV2EncodingContracts(t *testing.T) {
 			}
 		})
 	}
-	for _, value := range []any{make(chan int), json.RawMessage(`{`), json.RawMessage{}, time.Second} {
+	for _, value := range []any{make(chan int), jsontext.Value(`{`), jsontext.Value{}, time.Second} {
 		if got, err := EncodeJSON(value); err == nil {
 			t.Fatalf("EncodeJSON(%#v) = %q without an error", value, got)
 		}
