@@ -96,6 +96,15 @@ func (e *BindError) Error() string { return fmt.Sprintf("sqlx: row %d: %v", e.Ro
 
 func (e *BindError) Unwrap() error { return e.Err }
 
+// Built-in consumers share a raw cursor. Checking Err here keeps driver
+// failures separate from application scanner and visitor errors.
+func bindIterationError(cursor RowCursor, read int) error {
+	if err := cursor.Err(); err != nil {
+		return &BindError{read + 1, ClassifyError(err)}
+	}
+	return nil
+}
+
 // DuplicateKeyError reports a collision under the [DuplicateKeyReject] policy.
 type DuplicateKeyError struct{ Key any }
 

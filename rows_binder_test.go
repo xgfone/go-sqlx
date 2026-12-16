@@ -262,7 +262,9 @@ func TestMapModesAndDuplicatePolicies(t *testing.T) {
 				err := mode.bind(rows, &got)
 				if policy == DuplicateKeyReject {
 					collision, ok := errors.AsType[*DuplicateKeyError](err)
-					if !ok || collision.Key != "a" || !reflect.DeepEqual(got, mode.initial) {
+					if !ok || collision.Key != "a" ||
+						errors.Is(err, ErrDuplicateKey) ||
+						!reflect.DeepEqual(got, mode.initial) {
 						t.Fatal(got, err)
 					}
 				} else {

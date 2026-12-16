@@ -102,8 +102,8 @@ func (b *sliceRowsBinding) scanRows(scanner RowCursor, scan RowScanFunc) error {
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		return &BindError{row + 1, err}
+	if err := bindIterationError(scanner, row); err != nil {
+		return err
 	}
 
 	if row == 0 {
@@ -207,8 +207,8 @@ func (b *typedSliceBinding[S, T]) scanRows(scanner RowCursor, scan RowScanFunc) 
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		return &BindError{row + 1, err}
+	if err := bindIterationError(scanner, row); err != nil {
+		return err
 	}
 	if row == 0 && b.mode == BindAppend {
 		b.staged = *b.pointer

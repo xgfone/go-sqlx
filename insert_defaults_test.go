@@ -699,25 +699,63 @@ func TestInsertDefaultResultErrorSummary(t *testing.T) {
 	}
 }
 
+func TestInsertDefaultCommitError(t *testing.T) {
+	cause := &testDriverError{kind: ErrDuplicateKey}
+	f := &txFixture{commitErr: cause}
+	std := sql.OpenDB(txConnector{f})
+	t.Cleanup(func() { _ = std.Close() })
+	result, err := Insert().SetDialect(dialect.SQLite).SetExecutor(std).Into("users").
+		Structs([]portableInsertRecord{{Name: "A"}, {Name: "B", Age: 20}}).
+		ExecContext(t.Context())
+	if result != nil || !errors.Is(err, ErrDuplicateKey) ||
+		errors.Unwrap(err) != cause || f.committed != 1 {
+		t.Fatal("lost the commit error from a split insert", result, err, f)
+	}
+}
+
 func TestInsertDefaultTransactionCapabilityFailures(t *testing.T) {
-	cause, rollbackErr := errors.New("execution failed"), errors.New("rollback failed")
+	cause := &testDriverError{kind: ErrDuplicateKey}
+	rollbackErr := errors.New("rollback failed")
 	f := &txFixture{rollbackErr: rollbackErr}
 	std := sql.OpenDB(insertTxConnector{
 		f,
-		func(context.Context, string, []driver.NamedValue) (driver.Result, error) {
-			return nil, cause
+		func(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+			if strings.HasPrefix(query, "INSERT ") {
+				return nil, cause
+			}
+			return driver.RowsAffected(0), nil
 		},
 	})
 	t.Cleanup(func() { _ = std.Close() })
 
-	b := Insert().Into("users").SetDialect(dialect.SQLite).SetExecutor(std).
+	db := &DB{Dialect: dialect.SQLite}
+	b := db.Insert().Into("users").SetExecutor(std).
 		Structs([]portableInsertRecord{{Name: "A"}, {Name: "B", Age: 20}})
 
-	if result, err := b.ExecContext(t.Context()); result != nil ||
-		!errors.Is(err, cause) || !errors.Is(err, rollbackErr) || f.rolled != 1 {
-		t.Fatal("automatic rollback error was hidden", result, err, f)
+	result, err := b.ExecContext(t.Context())
+	if result != nil || !errors.Is(err, ErrDuplicateKey) || !errors.Is(err, cause) ||
+		!errors.Is(err, rollbackErr) || f.rolled != 1 {
+		t.Fatal("duplicate key or automatic rollback error was hidden", result, err, f)
 	}
 
+	var observed error
+	wrapped := WrapExecutor(db.WithExecutor(std), func(_ string, _ []any, err error) { observed = err })
+	nested := b.Clone().SetDB(nil).SetDialect(dialect.SQLite).SetExecutor(wrapped)
+	_, err = nested.ExecContext(t.Context())
+	if !errors.Is(observed, ErrDuplicateKey) || !errors.Is(err, observed) || !errors.Is(err, rollbackErr) {
+		t.Fatal("automatic transaction lost the nested DB's classified error", err)
+	}
+
+	tx, err := std.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	result, err = b.SetExecutor(tx).ExecContext(t.Context())
+	if result != nil || !errors.Is(err, ErrDuplicateKey) || !errors.Is(err, cause) || f.rolled != 2 {
+		t.Fatal("savepoint lost the duplicate key or rolled back the transaction", result, err, f)
+	}
 }
 
 // A custom executor may hide its inner pool while promoting BeginTx.

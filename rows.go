@@ -176,7 +176,7 @@ func (r *Rows) Err() error {
 	if r == nil || r.rows == nil {
 		return errors.New("sqlx: nil rows")
 	}
-	return r.rows.Err()
+	return ClassifyError(r.rows.Err())
 }
 
 // Bind replaces a collection. Built-in binders publish a non-nil empty
@@ -368,5 +368,5 @@ func (r *Rows) Close() error {
 	if r.rows == nil {
 		return nil
 	}
-	return r.rows.Close()
+	return ClassifyError(r.rows.Close())
 }

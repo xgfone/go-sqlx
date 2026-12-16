@@ -252,6 +252,47 @@ PostgreSQL/SQLite use `OnConflict(ConflictColumns(...).DoNothing())` or
 Use `Returning`/`ReturningExprAlias` with `Query` methods on supported dialects;
 `Exec` rejects `RETURNING`. See [conflict handling](docs/sql-syntax.md#conflict-handling).
 
+### Detecting duplicate keys
+
+Import the [MySQL adapter](https://github.com/xgfone/go-sqlx-mysql) to recognize
+MySQL error 1062 for both primary keys and unique indexes. The adapter registers
+the concrete driver error type process-wide. This works with any driver alias,
+existing pools and standalone transactions such as `sqlx.Insert().SetExecutor(tx)`.
+Importing only the MySQL driver leaves its errors unchanged.
+
+```go
+import (
+    "errors"
+    "fmt"
+
+    "github.com/xgfone/go-sqlx"
+
+    _ "github.com/xgfone/go-sqlx-mysql"
+)
+
+err := sqlx.NewOper[User]("users").WithDB(db).Insert(ctx, user)
+if errors.Is(err, sqlx.ErrDuplicateKey) {
+    return fmt.Errorf("user key already in use: %w", err)
+}
+return err
+```
+
+The same check works for builders, batches and statement templates. It survives
+`%w` wrapping, and `errors.As` still recovers the original driver error. Inspect
+that error to identify the constraint before deciding whether to retry or read
+an existing row. Map binding collisions remain `*sqlx.DuplicateKeyError`.
+
+SQLx classifies driver errors from preparation, execution, queries, built-in
+row iteration and closing, and commits it manages. Use `db.QueryRowOneContext`
+or a builder's `QueryRowContext` for automatic detection on a single row.
+`db.QueryRowContext` returns a native `*sql.Row`. For errors returned directly
+by `database/sql`, including calls on a native statement, cursor or transaction,
+apply `sqlx.ClassifyError` explicitly.
+
+```go
+err := sqlx.ClassifyError(db.QueryRowContext(ctx, query, args...).Scan(&id))
+```
+
 ## Binding results
 
 `Rows.Bind(&slice)` replaces, `Rows.Append(&slice)` appends, and
@@ -424,8 +465,8 @@ in its specified order.
 SQLite batches atomically. They first look for an existing `*sql.Tx` through the
 executor's `Unwrap` chain and use a savepoint with its original wrappers. Otherwise,
 they check the wrapper chain and start a transaction on a concrete `*sql.DB` or
-`*sql.Conn`. `WrapExecutor` callbacks retain their order and run once per statement;
-transparent `*sqlx.DB` layers are also supported. Custom wrapper rebuilding is
+`*sql.Conn`. `WrapExecutor` callbacks run once per statement and retain their
+order relative to `*sqlx.DB` error classification. Custom wrapper rebuilding is
 currently unsupported: use `WrapExecutor` for SQL logging/statistics, or expose
 a caller-managed `*sql.Tx` through `Unwrap`. Unsupported executors fail before
 `BeginTx` or SQL. The global interceptor is not applied again, and caller-owned
@@ -620,7 +661,8 @@ return db.Transaction(ctx, nil, func(txdb *sqlx.DB) error {
 `Transaction` commits on a `nil` callback error and rolls back on error or panic.
 Rollback errors other than `sql.ErrTxDone` are wrapped with rollback context and
 joined with the returned error; use `errors.Is`/`errors.As` to inspect both causes.
-A successful rollback or `sql.ErrTxDone` leaves the original error unchanged.
+A successful rollback or `sql.ErrTxDone` leaves the callback error unchanged.
+Commit errors go through `sqlx.ClassifyError`.
 Panics propagate unchanged, even if rollback fails. The supplied executor is
 borrowed and is never closed by `Transaction`; the owner closes the pool or
 connection separately. Use the supplied `DB` throughout the callback; `BeginTx`
@@ -671,6 +713,16 @@ Custom dialects implement `Dialect`'s identifier, placeholder, pagination, gramm
 lexical and connection methods. `Register` lookup names with `dialect.Register`
 or `MustRegister`. See the [API reference](https://pkg.go.dev/github.com/xgfone/go-sqlx)
 and [syntax guide](docs/sql-syntax.md) for extension contracts.
+
+Driver adapters must call `sqlx.RegisterErrorClassifier` once per concrete error
+type during initialization, typically in `init`. Complete all registrations before
+SQLx starts classifying errors. SQLx does not guarantee that registration can run
+concurrently with another registration or with `sqlx.ClassifyError`.
+
+The classifier `func(E) error` must be safe for concurrent use. Return the
+matching sentinel or `nil` for an unknown code. Additional categories for that
+type belong in the same function. `sqlx.ClassifyError` uses the first recognized
+error in the error tree.
 
 Run `go test ./...`. SQLite execution tests use Python's SQLite 3.39+ when
 available; core tests do not require database servers.

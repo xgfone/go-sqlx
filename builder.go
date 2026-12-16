@@ -148,12 +148,18 @@ func (b *builderBase) execStatement(ctx context.Context, s statementWriter) (sql
 	}
 
 	defer releaseBuildContext(c)
-	r, e := b.runner()
-	if e != nil {
-		return nil, e
+	return b.execBorrowed(ctx, q, c.argsView())
+}
+
+// An executor override can be a bare transaction with no DB to classify errors.
+func (b *builderBase) execBorrowed(ctx context.Context, query string, args []any) (sql.Result, error) {
+	r, err := b.runner()
+	if err != nil {
+		return nil, err
 	}
 
-	return r.ExecContext(ctx, q, c.argsView()...)
+	result, err := r.ExecContext(ctx, query, args...)
+	return result, ClassifyError(err)
 }
 
 func (b *builderBase) queryStatement(ctx context.Context, s statementWriter) (*sql.Rows, []string, error) {
@@ -170,7 +176,7 @@ func (b *builderBase) queryStatement(ctx context.Context, s statementWriter) (*s
 
 	rows, e := r.QueryContext(ctx, q, c.argsView()...)
 	if e != nil {
-		return nil, nil, e
+		return nil, nil, ClassifyError(e)
 	}
 	if rows == nil {
 		return nil, nil, errors.New("sqlx: executor returned nil rows")

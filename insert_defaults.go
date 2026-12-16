@@ -43,7 +43,7 @@ type InsertStatement struct {
 // ExecContext first looks for an existing *sql.Tx exposed through Unwrap and
 // executes split statements atomically using a savepoint and the original runner.
 // Otherwise it starts a transaction on *sql.DB or *sql.Conn, preserving only
-// [WrapExecutor] layers and transparent *DB layers. Callbacks retain their order
+// [WrapExecutor] and *DB layers. Callbacks retain their order
 // without reapplying the interceptor. Custom wrapper rebuilding is unsupported;
 // use WrapExecutor for SQL logging/statistics, or expose a caller-owned *sql.Tx.
 // Unsupported executors fail before BeginTx or SQL. Caller-owned DB/Conn objects
@@ -205,13 +205,8 @@ func (b *InsertBuilder) execDefaultBatch(ctx context.Context) (sql.Result, error
 	}
 	defer releaseBuildContext(c)
 
-	runner, err := b.runner()
-	if err != nil {
-		return nil, err
-	}
-
 	// A successful build always owns a non-nil context; borrow its arguments.
-	return runner.ExecContext(ctx, query, c.args...)
+	return b.execBorrowed(ctx, query, c.args)
 }
 
 // Keep split planning and error inspection outside the ordinary execution path.
@@ -235,45 +230,47 @@ func (b *InsertBuilder) execSplitInsert(ctx context.Context, batches []*InsertBu
 	}
 
 	if tx, ok := AsExecutor[*sql.Tx](runner); ok && tx != nil {
-		return execInsertSavepoint(ctx, runner, tx, statements)
+		result, err := execInsertSavepoint(ctx, runner, tx, statements)
+		return result, ClassifyError(err)
 	}
 
-	source, callbacks, err := insertTransactionSource(runner)
+	source, layers, err := insertTransactionSource(runner)
 	if err != nil {
 		return nil, err
 	}
 
-	return execInsertTransaction(ctx, source, statements, callbacks)
+	result, err := execInsertTransaction(ctx, source, statements, layers)
+	return result, ClassifyError(err)
 }
 
-// Inspect the chain once, collecting only WrapExecutor callbacks and selecting
-// a concrete *sql.DB or *sql.Conn before starting a transaction. TxBeginner is
-// only their shared method signature, not a custom capability lookup.
-func insertTransactionSource(runner Executor) (TxBeginner, []func(string, []any, error), error) {
-	var callbacks []func(string, []any, error)
+// Preserve the relative order of callbacks and driver error classification.
+// Only concrete *sql.DB and *sql.Conn can start an automatic transaction.
+func insertTransactionSource(runner Executor) (TxBeginner, []Executor, error) {
+	var layers []Executor
 	for runner != nil {
 		switch e := runner.(type) {
 		case *DB:
 			if e != nil {
-				runner = e.Executor // DB forwards SQL directly to its embedded executor.
+				layers = append(layers, e)
+				runner = e.Executor
 				continue
 			}
 
 		case *afterExecutor:
 			if e != nil {
-				callbacks = append(callbacks, e.after)
+				layers = append(layers, e)
 				runner = e.Executor
 				continue
 			}
 
 		case *sql.DB:
 			if e != nil {
-				return e, callbacks, nil
+				return e, layers, nil
 			}
 
 		case *sql.Conn:
 			if e != nil {
-				return e, callbacks, nil
+				return e, layers, nil
 			}
 
 		default:
@@ -289,7 +286,7 @@ func execInsertTransaction(
 	ctx context.Context,
 	beginner TxBeginner,
 	statements []InsertStatement,
-	callbacks []func(string, []any, error),
+	layers []Executor,
 ) (result sql.Result, err error) {
 	tx, err := beginner.BeginTx(ctx, nil)
 	if err != nil {
@@ -307,8 +304,14 @@ func execInsertTransaction(
 	}()
 
 	var runner Executor = tx
-	for _, callback := range slices.Backward(callbacks) {
-		runner = WrapExecutor(runner, callback)
+	for _, layer := range slices.Backward(layers) {
+		switch e := layer.(type) {
+		case *afterExecutor:
+			runner = WrapExecutor(runner, e.after)
+
+		case *DB:
+			runner = &DB{Executor: runner}
+		}
 	}
 
 	result, err = execInsertStatements(ctx, runner, statements)
@@ -381,7 +384,8 @@ func execInsertControl(ctx context.Context, runner Executor, query string, compl
 		return result, err
 
 	case *DB:
-		return execInsertControl(ctx, e.Executor, query, complete)
+		result, err := execInsertControl(ctx, e.Executor, query, complete)
+		return result, ClassifyError(err)
 
 	default:
 		result, err := runner.ExecContext(ctx, query)

@@ -116,8 +116,8 @@ func (b *chunkedSliceBinding[S, T]) scanRows(cursor RowCursor, scan RowScanFunc)
 		b.used++
 	}
 
-	if err := cursor.Err(); err != nil {
-		return &BindError{row + 1, err}
+	if err := bindIterationError(cursor, row); err != nil {
+		return err
 	}
 	if row == 0 && b.mode == BindAppend {
 		b.staged = *b.pointer

@@ -85,6 +85,44 @@ func TestDBTransactionLifecycle(t *testing.T) {
 	}
 }
 
+func TestTransactionNestedDriverError(t *testing.T) {
+	cause := &testDriverError{kind: ErrDuplicateKey}
+	f := &txFixture{}
+	pool := sql.OpenDB(insertTxConnector{
+		f,
+		func(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+			return nil, cause
+		},
+	})
+	t.Cleanup(func() { _ = pool.Close() })
+	inner := &DB{Executor: pool}
+	wrapped := WrapExecutor(inner, func(string, []any, error) {})
+	insert := func(db *DB) error {
+		_, err := db.Insert().Into("items").Values(1).ExecContext(t.Context())
+		return err
+	}
+	for _, e := range []Executor{inner, wrapped} {
+		db := &DB{Dialect: dialect.MySQL, Executor: e}
+		for _, err := range []error{insert(db), db.Transaction(t.Context(), nil, insert)} {
+			if !errors.Is(err, ErrDuplicateKey) || !errors.Is(err, cause) {
+				t.Errorf("%T lost driver classification: %v", e, err)
+			}
+		}
+	}
+	if f.rolled != 2 || f.committed != 0 {
+		t.Fatal("unexpected transaction state", f)
+	}
+	f.commitErr = cause
+	err := inner.Transaction(t.Context(), nil, func(*DB) error { return nil })
+	if !errors.Is(err, ErrDuplicateKey) || errors.Unwrap(err) != cause {
+		t.Fatal("commit error lost driver classification", err)
+	}
+	err = inner.Transaction(t.Context(), nil, func(*DB) error { return cause })
+	if err != cause {
+		t.Fatal("transaction changed an application callback error", err)
+	}
+}
+
 func TestDBTransactionBeginFailure(t *testing.T) {
 	beginErr := errors.New("begin failed")
 	for _, tc := range []struct {

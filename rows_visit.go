@@ -87,10 +87,7 @@ func visitRows[T any](
 		}
 	}
 
-	if err := cursor.Err(); err != nil {
-		return &BindError{row + 1, err}
-	}
-	return nil
+	return bindIterationError(cursor, row)
 }
 
 // Partial-result operations retain both the primary failure and a close error.

@@ -265,8 +265,8 @@ func (b *mapRowsBinding[M, K, V]) scanRows(scanner RowCursor, scan RowScanFunc, 
 		b.staged[key] = value
 	}
 
-	if err := scanner.Err(); err != nil {
-		return &BindError{row + 1, err}
+	if err := bindIterationError(scanner, row); err != nil {
+		return err
 	}
 
 	if row == 0 {

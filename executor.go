@@ -7,6 +7,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"reflect"
+	"sync"
 )
 
 var _ Executor = (*sql.DB)(nil)
@@ -19,6 +22,94 @@ var _ TxBeginner = (*DB)(nil)
 // [DB.QueryRowOneContext] or [StatementTemplate] cannot execute because
 // no executor is configured.
 var ErrNoExecutor = errors.New("sqlx: no executor configured")
+
+// ErrDuplicateKey matches a primary key or unique constraint violation recognized
+// by the driver adapter. Use [errors.Is] to test for it and [errors.As] to inspect
+// the original driver error. Map binding collisions use [DuplicateKeyError].
+var ErrDuplicateKey = errors.New("sqlx: duplicate key")
+
+// Keep the driver's message and its original error chain intact.
+type classifiedError struct {
+	kind error
+	error
+}
+
+func (e *classifiedError) Unwrap() error        { return e.error }
+func (e *classifiedError) Is(target error) bool { return target == e.kind }
+
+// A standalone *sql.Tx doesn't expose its driver. Dispatch on the concrete
+// error type so the same adapter works with or without a bound DB.
+var errorClassifiers sync.Map
+
+func loadErrorClassifier(typ reflect.Type) func(error) error {
+	fn, ok := errorClassifiers.Load(typ)
+	if !ok {
+		return nil
+	}
+	return fn.(func(error) error)
+}
+
+func storeErrorClassifier(typ reflect.Type, classify func(error) error) error {
+	if _, loaded := errorClassifiers.LoadOrStore(typ, classify); loaded {
+		return fmt.Errorf("sqlx: error classifier for %v already registered", typ)
+	}
+	return nil
+}
+
+// RegisterErrorClassifier registers a process-wide classifier for the exact
+// concrete driver error type E. Duplicate registrations, interfaces and nil
+// functions fail.
+//
+// Complete all registrations during initialization, before SQLx starts
+// classifying errors. SQLx does not guarantee that registration can run
+// concurrently with another registration or with [ClassifyError].
+//
+// The classifier must be safe for concurrent use and return a comparable
+// sentinel for a recognized error or nil to leave it unchanged.
+func RegisterErrorClassifier[E error](classify func(E) error) error {
+	typ := reflect.TypeFor[E]()
+	if typ.Kind() == reflect.Interface || classify == nil {
+		return errors.New("sqlx: error classifier requires a concrete error type and a non-nil function")
+	}
+	return storeErrorClassifier(typ, func(err error) error { return classify(err.(E)) })
+}
+
+// ClassifyError adds an [errors.Is] match for the first recognized driver
+// error in err's tree, preserving its message and original error chain.
+// Nil, unrecognized and already classified errors pass through unchanged.
+// Use it for errors returned directly by database/sql, such as [sql.Row.Scan].
+func ClassifyError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if kind := driverErrorKind(err); kind != nil && !errors.Is(err, kind) {
+		return &classifiedError{error: err, kind: kind}
+	}
+	return err
+}
+
+func driverErrorKind(err error) error {
+	for !nilBindingValue(err) {
+		if classified, ok := err.(*classifiedError); ok {
+			return classified.kind
+		}
+		if classify := loadErrorClassifier(reflect.TypeOf(err)); classify != nil {
+			if kind := classify(err); kind != nil {
+				return kind
+			}
+		}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, cause := range joined.Unwrap() {
+				if kind := driverErrorKind(cause); kind != nil {
+					return kind
+				}
+			}
+			return nil
+		}
+		err = errors.Unwrap(err)
+	}
+	return nil
+}
 
 // Executor is used to execute the sql statement. It does not imply ownership of
 // the underlying database/connection; query and transaction helpers do not close
@@ -50,8 +141,8 @@ var defaultExecutorInterceptor func(Executor) Executor
 // The interceptor must return a usable executor and should preserve the original
 // through Unwrap() [Executor]. It may receive an already wrapped executor; use
 // [AsExecutor] to avoid installing the same middleware more than once.
-// Automatically split INSERTs preserve [WrapExecutor] layers when starting a
-// transaction. Other wrappers require an existing *[sql.Tx] exposed by Unwrap.
+// Automatically split INSERTs preserve [WrapExecutor] and *[DB] layers when
+// starting a transaction. Other wrappers require a *[sql.Tx] exposed by Unwrap.
 // Use WrapExecutor for logging/statistics that must also observe automatic
 // transactions.
 //

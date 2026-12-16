@@ -99,6 +99,26 @@ func (db *DB) Unwrap() Executor {
 	return db.Executor
 }
 
+// PrepareContext classifies errors from preparation. For later errors from
+// the returned *[sql.Stmt], use [ClassifyError].
+func (db DB) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	stmt, err := db.Executor.PrepareContext(ctx, query)
+	return stmt, ClassifyError(err)
+}
+
+// ExecContext executes a statement and classifies driver errors with [ClassifyError].
+func (db DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	result, err := db.Executor.ExecContext(ctx, query, args...)
+	return result, ClassifyError(err)
+}
+
+// QueryContext classifies errors from starting a query. Use [DB.QueryRowsContext]
+// for automatic classification during iteration and closing.
+func (db DB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	rows, err := db.Executor.QueryContext(ctx, query, args...)
+	return rows, ClassifyError(err)
+}
+
 // BeginTx starts a transaction using the first [TxBeginner] in the executor's
 // Unwrap chain (see [AsExecutor]). Bind the returned *[sql.Tx] with [DB.WithExecutor]
 // or a builder method such as [SelectBuilder.SetExecutor] to apply the configured
@@ -121,8 +141,8 @@ func (db *DB) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
 // roll back and lets the original panic propagate, even if rollback fails.
 // A rollback error other than [sql.ErrTxDone] is wrapped with rollback context
 // and joined with the returned error; [errors.Is]/[errors.As] can inspect both.
-// When rollback succeeds or reports [sql.ErrTxDone], the original callback or
-// commit error is returned unchanged. Transaction never closes db's executor.
+// When rollback succeeds or reports [sql.ErrTxDone], callback errors are returned
+// unchanged. Commit errors use [ClassifyError]. Transaction never closes db's executor.
 //
 // All transaction operations must use the DB passed to f; existing Table/Oper
 // values must be rebound to it. f must not commit or roll back the transaction
@@ -145,7 +165,7 @@ func (db *DB) Transaction(ctx context.Context, opts *sql.TxOptions, f func(*DB) 
 		return
 	}
 
-	return tx.Commit()
+	return ClassifyError(tx.Commit())
 }
 
 // Close closes a caller-owned database/connection. Call it only when the caller

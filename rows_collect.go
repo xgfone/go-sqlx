@@ -100,8 +100,5 @@ func (c *sliceCollector[S, T]) scanRows(cursor RowCursor, scan RowScanFunc) erro
 		c.values = pending
 	}
 
-	if err := cursor.Err(); err != nil {
-		return &BindError{len(c.values) + 1, err}
-	}
-	return nil
+	return bindIterationError(cursor, len(c.values))
 }
