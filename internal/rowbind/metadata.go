@@ -32,10 +32,17 @@ type Field struct {
 	// It excludes the leaf field and the pointer wrapping the root model.
 	PointerParent bool
 
+	// LimitValuer selects encoded-text validation instead of the string fast path.
+	LimitValuer bool
+	// LimitCopyValuer marks a value field whose pointer, but not its value,
+	// implements driver.Valuer. Such a field needs an independent shallow copy.
+	LimitCopyValuer bool
+
 	scanMode uint8
 	setter   fieldSetter
 
-	// StringLimit is compiled from SQL tags and applied only when inserting.
+	// StringLimit is compiled from SQL tags for insertion and explicit model
+	// write rules. It never transforms scanned values.
 	StringLimit *sqltype.StringLimit
 }
 
@@ -242,9 +249,11 @@ func collectFields(
 			Indexes:    indexes,
 			IgnoreZero: opts.IgnoreZero,
 
-			StringLimit:    opts.StringLimit,
-			PointerParent:  pointerParent,
-			SelectExplicit: opts.SelectExplicit,
+			StringLimit:     opts.StringLimit,
+			LimitValuer:     opts.LimitValuer,
+			LimitCopyValuer: opts.LimitCopyValuer,
+			PointerParent:   pointerParent,
+			SelectExplicit:  opts.SelectExplicit,
 
 			scanMode: fieldScanMode(f.Type),
 			setter:   compileFieldSetter(f.Type),

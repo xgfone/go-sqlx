@@ -16,7 +16,8 @@ import (
 // [StatementTemplate.Bind] and execution never reapply it. Use [RuleColumn.Name]
 // or [RuleColumn.Column] to reuse this definition in queries; reading the column
 // does not apply the rule. Raw paths, ordinary [Column] assignments and struct
-// inserts do not use it. A zero [RuleColumn] has no rule and rejects non-nil data.
+// inserts do not use it. [RuleColumnFromStruct] derives an explicit rule from
+// struct tags. A zero [RuleColumn] has no rule and rejects non-nil data.
 type RuleColumn struct {
 	column Column
 	rule   ValueRule
@@ -47,7 +48,8 @@ func (c RuleColumn) Column() Column { return c.column }
 // [StatementTemplate.Bind] rejects it as a runtime slot input even when name
 // is empty. For a named input to a positional template slot, apply the input's
 // Value field instead. [driver.Valuer] implementations are passed to the rule
-// as-is; no driver conversion or deep copy is performed.
+// as-is. RuleColumn itself performs no driver conversion or deep copy; the rule
+// may do so, as with the length rules returned by [RuleColumnFromStruct].
 func (c RuleColumn) Apply(value any) (any, error) {
 	value, err := c.apply(value)
 	if err != nil {

@@ -16,9 +16,11 @@ import (
 // fieldOptions contains every supported SQL tag option. Metadata consumers use
 // these parsed values without interpreting the tag again.
 type fieldOptions struct {
-	IgnoreZero     bool
-	SelectExplicit bool
-	StringLimit    *sqltype.StringLimit
+	IgnoreZero      bool
+	SelectExplicit  bool
+	LimitCopyValuer bool
+	LimitValuer     bool
+	StringLimit     *sqltype.StringLimit
 }
 
 // Parse all SQL tag options in one pass when compiling the model. Unrelated
@@ -111,22 +113,23 @@ func parseFieldOptions(options string, t reflect.Type) (result fieldOptions, err
 		return fieldOptions{}, errors.New("overflow and lenunit require maxlen")
 	}
 
-	// Explicit length tags operate on string data without invoking or bypassing
-	// a custom driver.Valuer. Pointer chains retain NULL semantics when nil.
-	for {
-		if t.Implements(_valuertype) || reflect.PointerTo(t).Implements(_valuertype) {
-			return fieldOptions{}, errors.New("maxlen does not support driver.Valuer fields")
-		}
-
-		if t.Kind() != reflect.Pointer {
-			break
-		}
-
-		t = t.Elem()
+	// Keep field capabilities in the existing model metadata. Only a direct T
+	// field can use the copy shortcut: *T preserves its receiver, and defined
+	// pointer types must be traversed before deciding whether a copy is needed.
+	base, err := indirectType(t)
+	if err != nil {
+		return fieldOptions{}, err
+	}
+	valuer := base.Implements(_valuertype)
+	pointerValuer := reflect.PointerTo(base).Implements(_valuertype)
+	result.LimitValuer = valuer || pointerValuer
+	result.LimitCopyValuer = t == base && !valuer && pointerValuer
+	if !result.LimitValuer && base.Kind() != reflect.String {
+		return fieldOptions{}, errors.New("maxlen requires a string, driver.Valuer or pointer to either")
+	}
+	if result.LimitValuer && result.StringLimit.Overflow != sqltype.Reject {
+		return fieldOptions{}, errors.New("driver.Valuer length limits require overflow=reject")
 	}
 
-	if t.Kind() != reflect.String {
-		return fieldOptions{}, errors.New("maxlen requires a string or pointer to string")
-	}
 	return
 }

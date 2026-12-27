@@ -105,19 +105,21 @@ func (p *InsertPlan[T]) prepareDirectFields() {
 // an error. Empty slices otherwise leave the builder unchanged. Nonempty input
 // rejects incompatible columns, INSERT SELECT/DEFAULT VALUES sources, nil model
 // pointers and failing field reads. A failed call appends no rows, changes no
-// columns and does not set the builder's sticky error. User IsZero side
+// columns and does not set the builder's sticky error. User IsZero/Value side
 // effects cannot be rolled back. The builder must not be used concurrently or
-// reentered by an IsZero method.
+// reentered by an IsZero or Value method.
 //
 // Values are read during [InsertPlan.AppendTo], not
 // [InsertBuilder.Build]/[InsertBuilder.ExecContext]. Copies are shallow, just as
 // with [InsertBuilder.Structs]: pointer/slice members may still share objects with the caller.
 // String limits in SQL tags apply here without changing rows; tagged string
 // pointers bind snapshots of their values, including when already within limits.
-// A value field whose pointer implements [driver.Valuer] gets an independent
-// addressable copy; an existing pointer [driver.Valuer] remains shared. [driver.Valuer.Value]
-// is called
-// later by the driver. [InsertPlan.AppendTo] does not validate dialect-specific SQL features.
+// For tagged Valuers, Value is called once here and its string or nil result is
+// validated and retained; encoded strings support only overflow=reject. Untagged
+// Valuers remain deferred to the driver. A value field whose pointer implements
+// [driver.Valuer] gets an independent addressable shallow copy; existing pointer
+// Valuers remain shared. User Value methods must not mutate shared input or panic.
+// [InsertPlan.AppendTo] does not validate dialect-specific SQL features.
 func (p *InsertPlan[T]) AppendTo(b *InsertBuilder, rows []T) (err error) {
 	defer func() {
 		if r := recover(); r != nil {

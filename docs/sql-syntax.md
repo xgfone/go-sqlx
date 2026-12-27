@@ -159,6 +159,75 @@ data with `Apply` before `Bind`; `Build`/`Compile`/`Bind` do not retain or rerun
 For a runtime slot, apply its `Value` field instead: `Bind` rejects `sql.NamedArg`,
 including empty names.
 
+`RuleColumnFromStruct[T](column) (RuleColumn, error)` loads these assignment rules
+from a struct field's `sql` tag. Lookup uses the mapped column name (`name`, or
+`profile_name` for a nested field), without a table qualifier. T accepts struct
+pointer chains. Missing columns, missing `maxlen` and invalid model metadata
+return errors; no model instance or database schema lookup is needed.
+
+```go
+type User struct {
+    Name string                  `sql:"name,maxlen=64"`
+    Tags sqltype.JSON[[]string]  `sql:"tags,maxlen=32"`
+}
+
+tags, err := sqlx.RuleColumnFromStruct[User]("tags")
+if err != nil {
+    return err
+}
+
+update := sqlx.Update().Table("users").
+    Set(tags.Set(sqltype.JSON[[]string]{V: []string{"a", "b"}})).
+    Where(sqlx.Eq("id", id))
+```
+
+Model length rules accept strings, defined strings, Valuers and pointers, without
+checking Go assignability to the declared field. With `overflow=reject`, a non-nil
+Valuer's `Value()` runs once during `Apply`/`Set`/`InsertValue`; only `string` and
+`nil` results are accepted. Other overflow policies fail before calling `Value`.
+The actual encoded string is measured and retained as the argument. Value errors
+and `sqltype.StringLengthError` remain discoverable with `errors.Is`/`errors.As`,
+with column context. Valuer truncation is unsupported; `overflow=truncate` remains
+available for ordinary strings. Nil pointers become SQL NULL; nil collections
+implementing Valuer retain their own encoding semantics. No zero value is omitted
+by an explicit assignment, regardless of omission tags.
+
+The runtime input may have a different Go type from the model field: a rule from
+a `string` field can validate encoded text from a custom Valuer too. Values that
+directly implement Valuer, including both `T` and `*T` for a value-receiver method,
+use the same direct path. A pointer alone does not imply reflective traversal.
+Other input types and pointer chains use the fallback reader; it reuses the
+entry point's initial Valuer check rather than checking the same value twice.
+
+Struct INSERT length tags use the same processing during extraction (or
+`InsertPlan.AppendTo`). Unselected and omitted fields are not encoded. Metadata
+compilation and SELECT/scanning never invoke `Value`. Repeated builds, template
+compilation/binding and execution use the retained result. User Value methods
+must not mutate shared input or panic; pointer-only methods on value arguments
+use shallow copies. Ordinary pointer chains retain the Valuer receiver. Defined
+pointer types do not inherit methods; if traversal reaches a value whose pointer
+alone implements Valuer, it uses a shallow copy. Plans and rules do not retain
+per-input encoded results after processing them into destination builders/assignments.
+SQLite split-batch rendering/execution and compiled statement execution reuse
+those same snapshots. A new extraction or assignment runs the rule again;
+untagged and pass-through Valuers retain execution-time conversion on each call.
+
+The existing model metadata cache records Valuer capability and a flag for value
+fields whose pointer alone implements Valuer. Such fields make one independent
+addressable copy directly. Other input types and pointer chains use a shared
+reflective reader. Failed Valuer type assertions do not first box an addressable
+source field. Neither model metadata nor reusable rules retain input values or
+encoding results.
+Reject-only Valuer validation preserves the existing `driver.Value` interface.
+String truncation and defined-string snapshots retain their existing behavior.
+
+These capabilities extend v1 without changing ordinary assignments, untagged
+Valuers or `WithValueRule`/`sqltype.StringLimit` conversion behavior. Reuse model
+rules explicitly for UPDATE, including through `Oper[T]`. Database-computed
+expressions use `Column().Set` and remain subject to database constraints. To use
+a template, call the model rule's `Apply(input)` before passing its result to
+`Bind`; `Param` and SQL expressions cannot be checked as assignment-time text.
+
 ### Typed selection, ordering and joins
 
 `Asc`/`Desc` return `SortColumn`; set `Nulls` explicitly when needed. `As(alias)`

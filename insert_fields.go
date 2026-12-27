@@ -62,25 +62,28 @@ func insertField(v reflect.Value, field *rowbind.Field) any {
 }
 
 func insertLimitedString(v reflect.Value, field *rowbind.Field) any {
-	for v.Kind() == reflect.Pointer {
-		if v.IsNil() {
-			return nil
+	var err error
+	var value any
+	if field.LimitCopyValuer {
+		value, err = (structStringLimitRule{limit: *field.StringLimit}).copyValuer(v)
+	} else if field.LimitValuer {
+		value, err = (structStringLimitRule{limit: *field.StringLimit}).applyReflect(v)
+	} else {
+		// Metadata already excludes Valuers here. Preserve the existing string
+		// path without repeating capability checks for every inserted value.
+		for v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				return nil
+			}
+			v = v.Elem()
 		}
-		v = v.Elem()
-	}
 
-	s, err := field.StringLimit.ApplyString(v.String())
+		value, err = applyStructStringLimit(v, *field.StringLimit)
+	}
 	if err != nil {
 		panic(fmt.Errorf("sqlx: insert column %q: %w", field.Column, err))
 	}
-
-	if len(s) == v.Len() {
-		// An unchanged field can reuse its existing interface storage. Changed
-		// values and pointer fields are snapshots, never writes to the model.
-		return v.Interface()
-	}
-
-	return s
+	return value
 }
 
 // Reuse projection storage across model changes. Column indexes are initialized

@@ -204,6 +204,61 @@ it to a template slot. Shared rules must be immutable and safe for concurrent us
 `UTF8Bytes` selects byte counting; truncation preserves complete UTF-8 code
 points. See [rule preprocessing](docs/sql-syntax.md#rulecolumn-preprocessing).
 
+Use `RuleColumnFromStruct[T](column)` to reuse a struct field's length tags
+in explicit `UPDATE` or `INSERT` assignments:
+
+```go
+type User struct {
+    Tags sqltype.JSON[[]string] `sql:"tags,maxlen=32"`
+}
+
+tags, err := sqlx.RuleColumnFromStruct[User]("tags")
+if err != nil {
+    return err
+}
+
+input := sqltype.JSON[[]string]{V: []string{"a", "b"}}
+update := sqlx.Update().Table("users").Set(tags.Set(input)).Where(sqlx.Eq("id", id))
+insert := sqlx.Insert().Into("users").Struct(User{Tags: input})
+// Both validate the complete encoded string ["a","b"] against maxlen=32.
+```
+
+The lookup uses mapped SQL column names, including flattened nested prefixes
+such as `profile_name`. T can be a struct or a pointer chain to one. Unknown
+columns, fields without `maxlen` and invalid metadata return errors. The rule
+also accepts plain strings and pointers; it does not check Go assignability to
+the declared field type. `omitempty`, `omitzero` and `select=explicit` do not
+omit explicit assignments. `Set` and `InsertValue` retain errors for `Build`
+and execution; `Apply` returns them immediately.
+
+For model length rules with `overflow=reject`, non-nil `driver.Valuer` inputs
+are encoded once at assignment and must return `string` or `nil`. The checked
+result is retained; `Build`, `Compile` and execution do not encode it again.
+`overflow=truncate` is rejected before calling `Value` to avoid damaging encoded
+collections. Nil pointers bind SQL NULL, while nil slices/maps still use their
+Valuer's encoding. Value methods must not mutate shared input or panic;
+pointer-only Valuers on value arguments receive an addressable shallow copy.
+
+Length-tag metadata records whether the field uses Valuer conversion and whether
+a value field requires a pointer-only Valuer copy. The existing model metadata
+cache retains these flags. Plain strings, `*string` and direct Valuers have fast
+paths. Matching pointer-only value fields go directly to a shallow copy; other
+inputs use one shared reflective reader. A copy never uses the original field's
+address. Reject-only validation reuses the returned `driver.Value` without boxing
+the checked string again.
+
+This is an additive v1 API. Ordinary `Set`, `Oper[T].Update`, custom `WithValueRule`
+rules and `sqltype.StringLimit` do not automatically acquire model metadata or
+Valuer conversion. Use the returned rule explicitly. SQL expressions and template
+slots follow the same rules as other `RuleColumn` values; validate runtime template
+data with `Apply` before `Bind`.
+
+Untagged Valuers and pass-through custom rules still run `Value` on every
+execution, including template execution. Model rules run it while extracting
+or assigning each value; subsequent builds, SQLite batch splitting and template
+execution reuse the checked text. Implicit struct INSERTs still honor omission
+tags, while explicit UPDATE and `InsertValue` assignments include zero values.
+
 ## Composition
 
 `String` column and table names are identifier paths. `Ident("literal.dot")`
@@ -507,8 +562,18 @@ roll back the transaction can also discard caller changes made before the batch,
 following the database's own conflict policy.
 
 Length tags `maxlen=N`, `overflow=reject|truncate` and `lenunit=runes|utf8bytes`
-apply during struct insertion, preserving the model. They support string fields
-and pointers, exclude `Valuer` fields, and never transform scan results.
+apply during struct insertion. String fields and pointer chains retain their
+existing rejection/truncation semantics. Fields implementing `driver.Valuer`,
+including pointer-only implementations, can also use `maxlen`: extraction calls
+`Value` once, checks its `string` or `nil` result, and retains that snapshot.
+Other result types (including `[]byte`) and Valuer truncation are rejected.
+Length units measure the complete encoded text, including separators, quotes
+and escapes. Default rune counting measures Unicode code points; `utf8bytes`
+measures UTF-8 bytes, not a database's encoding size.
+
+Omitted or unselected fields are not encoded. Untagged Valuers remain deferred to
+`database/sql`. These rules never transform scan results; use `RuleColumnFromStruct[T]`
+to reuse them in explicit UPDATE or named INSERT assignments.
 
 `CompileInsertPlan[T](columns...)` prepares a reusable field projection for repeated
 batches. Check `plan.AppendTo(builder, rows)` errors: a failed call appends no

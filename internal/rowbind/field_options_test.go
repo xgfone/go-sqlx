@@ -8,6 +8,7 @@ import (
 	"database/sql/driver"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgfone/go-sqlx/sqltype"
@@ -57,7 +58,15 @@ func TestFieldOptions(t *testing.T) {
 		},
 	} {
 		got, err := parseFieldOptions(tc.options, text)
-		if err != nil || !reflect.DeepEqual(got, tc.want) {
+		if err != nil ||
+			got.IgnoreZero != tc.want.IgnoreZero ||
+			got.SelectExplicit != tc.want.SelectExplicit ||
+			got.LimitValuer != tc.want.LimitValuer ||
+			got.LimitCopyValuer != tc.want.LimitCopyValuer ||
+			(got.StringLimit == nil) != (tc.want.StringLimit == nil) {
+			t.Fatalf("%q: got %#v, %v; want %#v", tc.options, got, err, tc.want)
+		}
+		if got.StringLimit != nil && *got.StringLimit != *tc.want.StringLimit {
 			t.Fatalf("%q: got %#v, %v; want %#v", tc.options, got, err, tc.want)
 		}
 	}
@@ -83,11 +92,9 @@ func TestStringLimitFieldTypes(t *testing.T) {
 	for _, typ := range []reflect.Type{
 		reflect.TypeFor[int](),
 		reflect.TypeFor[[]byte](),
+		reflect.TypeFor[[]string](),
+		reflect.TypeFor[map[string]string](),
 		reflect.TypeFor[any](),
-		reflect.TypeFor[sql.NullString](),
-		reflect.TypeFor[limitedValuer](),
-		reflect.TypeFor[*limitedValuer](),
-		reflect.TypeFor[limitedPointerValuer](),
 		reflect.TypeFor[struct{ Name string }](),
 	} {
 		model := reflect.StructOf([]reflect.StructField{{
@@ -107,6 +114,14 @@ func TestStringLimitFieldTypes(t *testing.T) {
 		reflect.TypeFor[customText](),
 		reflect.TypeFor[*customText](),
 		reflect.TypeFor[**string](),
+		reflect.TypeFor[sql.NullString](),
+		reflect.TypeFor[limitedValuer](),
+		reflect.TypeFor[*limitedValuer](),
+		reflect.TypeFor[**limitedValuer](),
+		reflect.TypeFor[limitedPointerValuer](),
+		reflect.TypeFor[sqltype.Strings](),
+		reflect.TypeFor[sqltype.JSONMap[int]](),
+		reflect.TypeFor[driver.Valuer](),
 	} {
 		model := reflect.StructOf([]reflect.StructField{{
 			Name: "Value",
@@ -122,6 +137,11 @@ func TestStringLimitFieldTypes(t *testing.T) {
 		if err != nil || again.Field("value").StringLimit != meta.Field("value").StringLimit {
 			t.Fatal("rule metadata was not reused")
 		}
+		if typ.Implements(_valuertype) || reflect.PointerTo(typ).Implements(_valuertype) {
+			if _, err := parseFieldOptions("maxlen=2,overflow=truncate", typ); err == nil {
+				t.Fatalf("accepted truncation of encoded %v", typ)
+			}
+		}
 	}
 
 	type ignored struct {
@@ -133,5 +153,86 @@ func TestStringLimitFieldTypes(t *testing.T) {
 	meta, err := Describe(reflect.TypeFor[ignored]())
 	if err != nil || len(meta.Fields()) != 1 {
 		t.Fatal("excluded fields must not compile rules", meta, err)
+	}
+}
+
+func TestStringLimitFieldCapabilities(t *testing.T) {
+	type namedPointer *limitedPointerValuer
+	for _, tc := range []struct {
+		typ        reflect.Type
+		valuer     bool
+		copyValuer bool
+	}{
+		{reflect.TypeFor[string](), false, false},
+		{reflect.TypeFor[**string](), false, false},
+		{reflect.TypeFor[limitedValuer](), true, false},
+		{reflect.TypeFor[*limitedValuer](), true, false},
+		{reflect.TypeFor[limitedPointerValuer](), true, true},
+		{reflect.TypeFor[*limitedPointerValuer](), true, false},
+		{reflect.TypeFor[**limitedPointerValuer](), true, false},
+		{reflect.TypeFor[namedPointer](), true, false},
+		{reflect.TypeFor[driver.Valuer](), true, false},
+		{reflect.TypeFor[*driver.Valuer](), true, false},
+	} {
+		// These Value methods panic if called: compilation remains type-only.
+		model := reflect.StructOf([]reflect.StructField{
+			{Name: "Value", Type: tc.typ, Tag: `sql:"value,maxlen=3"`},
+		})
+		meta, err := Describe(model)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		field := meta.Field("value")
+		if field.LimitValuer != tc.valuer || field.LimitCopyValuer != tc.copyValuer {
+			t.Fatalf("%v: got Valuer=%v, copy=%v; want %v, %v", tc.typ,
+				field.LimitValuer, field.LimitCopyValuer, tc.valuer, tc.copyValuer)
+		}
+		if again, err := Describe(model); err != nil || again != meta {
+			t.Fatal("existing model metadata must remain cached", err)
+		}
+	}
+
+	type cycle *cycle
+	if _, err := parseFieldOptions("maxlen=3", reflect.TypeFor[cycle]()); err == nil {
+		t.Fatal("recursive pointer field accepted")
+	}
+}
+
+func TestStringLimitConcurrentModelMetadata(t *testing.T) {
+	type fresh struct {
+		Value limitedPointerValuer `sql:"value,maxlen=3"`
+	}
+	typ := reflect.TypeFor[fresh]()
+	structCache.Delete(typ) // Unique to this test; make repeated -count runs cold.
+	const count = 32
+	start := make(chan struct{})
+	var ready, workers sync.WaitGroup
+	var metas [count]*Metadata
+	ready.Add(count)
+	for i := range count {
+		workers.Go(func() {
+			ready.Done()
+			<-start
+			meta, err := Describe(typ)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			metas[i] = meta
+		})
+	}
+	ready.Wait()
+	close(start)
+	workers.Wait()
+	for _, meta := range metas {
+		if meta == nil || meta != metas[0] {
+			t.Fatal("model metadata was not safely shared")
+		}
+
+		field := meta.Field("value")
+		if !field.LimitValuer || !field.LimitCopyValuer || field.StringLimit.Max != 3 {
+			t.Fatal("partial field metadata was published")
+		}
 	}
 }
