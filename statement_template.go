@@ -219,13 +219,25 @@ func (q *StatementTemplate) validateParams(params []any) (bool, error) {
 	if want := int(q.paramCount); len(params) != want {
 		return false, fmt.Errorf("sqlx: statement template expects %d parameters, got %d", want, len(params))
 	}
+
 	hasColumns := q.fixedColumns
 	for i, value := range params {
-		switch value.(type) {
-		case Column, *Column:
-			hasColumns = true
+		if value == nil {
+			continue
+		}
 
-		case Expression, SQLBuilder, sql.NamedArg:
+		// Separate assertions are faster than a type switch for ordinary values on Go 1.27.
+		_, isColumn := value.(Column)
+		_, isColumnPtr := value.(*Column)
+		if isColumn || isColumnPtr {
+			hasColumns = true
+			continue
+		}
+
+		_, isExpr := value.(Expression)
+		_, isNamed := value.(sql.NamedArg)
+		_, isBuilder := value.(SQLBuilder)
+		if isExpr || isNamed || isBuilder {
 			return false, fmt.Errorf("sqlx: Param(%d) requires a data value, got %T", i, value)
 		}
 	}
