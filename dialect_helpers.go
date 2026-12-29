@@ -44,7 +44,9 @@ func quotedPathSize(name string) int {
 
 func writeQuotedPath[C ~string](buf *strings.Builder, d Dialect, path C) {
 	kind := pathExpression
-	if _, ok := any(path).(Column); ok {
+	// A type switch keeps this wrapper within Go 1.27's inlining budget.
+	switch any(path).(type) {
+	case Column:
 		kind = columnPathExpression
 	}
 	writePath(buf, d, string(path), kind)
@@ -62,19 +64,20 @@ func writePath(buf *strings.Builder, d Dialect, name string, kind expressionKind
 			}
 		}
 
-		part, rest, more := strings.Cut(name, ".")
-		if part == "*" && !more && kind != columnRefExpression {
+		if i := strings.IndexByte(name, '.'); i >= 0 {
+			dialect.WriteIdent(buf, d, name[:i])
+			_ = buf.WriteByte('.')
+			name = name[i+1:]
+			continue
+		}
+
+		if name == "*" && kind != columnRefExpression {
 			_ = buf.WriteByte('*')
 		} else {
-			dialect.WriteIdent(buf, d, part)
+			dialect.WriteIdent(buf, d, name)
 		}
 
-		if !more {
-			return
-		}
-
-		_ = buf.WriteByte('.')
-		name = rest
+		return
 	}
 }
 
