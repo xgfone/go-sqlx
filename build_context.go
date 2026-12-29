@@ -176,8 +176,56 @@ func (a *BuildContext) writeArg(buf *strings.Builder, arg any) {
 	a.args = append(a.args, arg)
 }
 
+// Strip only a Column's internal marker, preserving its type and the caller's data.
+func columnData(value any) any {
+	switch c := value.(type) {
+	case Column:
+		if name := c.String(); name != string(c) {
+			return Column(name)
+		}
+
+	case *Column:
+		if c != nil {
+			if name := c.String(); name != string(*c) {
+				plain := Column(name)
+				return &plain
+			}
+		}
+
+	case sql.NamedArg:
+		data := columnData(c.Value)
+		if p, ok := c.Value.(*Column); ok && data == p {
+			return value
+		}
+		c.Value = data
+		return c
+	}
+	return value
+}
+
+// A compiled template must read fixed column pointers at bind time.
+func (a *BuildContext) columnArg(value any) any {
+	if _, ok := value.(*Column); ok && a.compiling {
+		return value
+	}
+	return columnData(value)
+}
+
+// Compare deferred pointers by their bound names without copying either one.
+func equalNamedValues(a, b any) bool {
+	left, _ := a.(*Column)
+	right, _ := b.(*Column)
+	if left != nil && right != nil {
+		return left == right || left.String() == right.String()
+	}
+	return reflect.DeepEqual(a, b)
+}
+
 func (a *BuildContext) namedArg(d Dialect, arg any) (value any, placeholder string, named bool) {
 	switch na := arg.(type) {
+	case Column, *Column:
+		arg = a.columnArg(na)
+
 	case templateParam:
 		if !a.compiling {
 			panic("sqlx.Param requires Compile")
@@ -192,6 +240,7 @@ func (a *BuildContext) namedArg(d Dialect, arg any) (value any, placeholder stri
 		}
 
 	case sql.NamedArg:
+		na.Value = a.columnArg(na.Value)
 		if e, ok := na.Value.(Expression); ok && e.kind() == parameterExpression {
 			panic("sqlx.Param inside sql.Named is not supported; use a positional Param")
 		}
@@ -211,7 +260,7 @@ func (a *BuildContext) namedArg(d Dialect, arg any) (value any, placeholder stri
 					}
 
 					if index, exists := a.named[na.Name]; exists {
-						if !reflect.DeepEqual(a.args[index].(sql.NamedArg).Value, na.Value) {
+						if !equalNamedValues(a.args[index].(sql.NamedArg).Value, na.Value) {
 							panic(fmt.Sprintf("sqlx: conflicting values for parameter %q", na.Name))
 						}
 						return nil, placeholder, true

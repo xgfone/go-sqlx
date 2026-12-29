@@ -214,13 +214,11 @@ func (f structInsertField) read(model reflect.Value, explicit bool) any {
 }
 
 func (f structInsertField) zero(v reflect.Value) bool {
-	if !v.IsValid() || v.IsZero() {
+	if !v.IsValid() {
 		return true
 	}
 	if f.flags&insertZeroMethod != 0 {
-		if z, ok := v.Interface().(interface{ IsZero() bool }); ok {
-			return z.IsZero()
-		}
+		return isZero(v, f.field.LimitValuer)
 	}
-	return false
+	return v.IsZero()
 }

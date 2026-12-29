@@ -131,6 +131,12 @@ func equivalentExpression(a, b Expression) bool {
 	if a.sql == b.sql && a.node == b.node {
 		return true
 	}
+	if a.node == columnRefExpression {
+		return a.matchesIdent(b)
+	}
+	if b.node == columnRefExpression {
+		return b.matchesIdent(a)
+	}
 	if a.isCustom() || b.isCustom() {
 		return false
 	}
@@ -158,6 +164,46 @@ func equivalentExpression(a, b Expression) bool {
 		return true
 	}
 	return reflect.DeepEqual(a, b)
+}
+
+// Match a Ref to Ident component by component, so Ident("a.b") cannot
+// share a parameter with the qualified path Column("a.b").Ref().
+func (ref Expression) matchesIdent(e Expression) bool {
+	prefix, name := splitColumnRef(ref.sql)
+	switch e.node {
+	case identifierExpression:
+		return prefix == "" && name == e.sql
+
+	case columnRefExpression:
+		// Ref quotes a trailing "*" with or without a marker.
+		p, n := splitColumnRef(e.sql)
+		return prefix == p && name == n
+	}
+
+	n, ok := e.node.(*expressionIdent)
+	if !ok || name != n.parts[len(n.parts)-1] {
+		return false
+	}
+
+	for _, part := range n.parts[:len(n.parts)-1] {
+		first, rest, more := strings.Cut(prefix, ".")
+		if !more || first != part {
+			return false
+		}
+		prefix = rest
+	}
+
+	return prefix == ""
+}
+
+// Keep the trailing dot in the qualifier, as splitColumnIdent does.
+func splitColumnRef(path string) (prefix, name string) {
+	if prefix, name, ok := splitColumnIdent(path); ok {
+		return prefix, name
+	}
+
+	i := strings.LastIndexByte(path, '.') + 1
+	return path[:i], path[i:]
 }
 
 // ORDER BY names and ordinals do not introduce new parameters. GROUP BY still

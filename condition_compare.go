@@ -22,6 +22,9 @@ func operand[T Operand](v T) Expression {
 	case Expression:
 		return value
 
+	case Column:
+		return Expression{node: columnPathExpression, sql: string(value)}
+
 	case string:
 		return Expression{node: pathExpression, sql: value}
 
@@ -46,41 +49,41 @@ func (op comparisonOp) String() string {
 	return [...]string{"=", "<>", ">", ">=", "<", "<="}[op]
 }
 
-type pathComparison struct {
-	left  string
+type pathComparison[C ~string] struct {
+	left  C
 	right any
 
 	op comparisonOp
 }
 
-func (n pathComparison) WriteCondition(w *SQLWriter) (bool, error) {
+func (n pathComparison[C]) WriteCondition(w *SQLWriter) (bool, error) {
 	w.start()
 	n.writeCondition(w.buf, w.ctx)
 	return true, nil
 }
 
-func (n pathComparison) writeCondition(buf *strings.Builder, c *BuildContext) {
+func (n pathComparison[C]) writeCondition(buf *strings.Builder, c *BuildContext) {
 	_ = buf.WriteByte('(')
-	c.WriteQuotedPath(buf, n.left)
+	writeQuotedPath(buf, c.Dialect(), n.left)
 	writeComparisonRight(buf, c, n.right, n.op)
 }
 
 // Equality is common enough to encode its operation and grouping in the type,
 // keeping its boxed description to just the two operands.
-type pathEquality struct {
-	left  string
+type pathEquality[C ~string] struct {
+	left  C
 	right any
 }
 
-func (n pathEquality) WriteCondition(w *SQLWriter) (bool, error) {
+func (n pathEquality[C]) WriteCondition(w *SQLWriter) (bool, error) {
 	w.start()
 	n.writeCondition(w.buf, w.ctx)
 	return true, nil
 }
 
-func (n pathEquality) writeCondition(buf *strings.Builder, c *BuildContext) {
+func (n pathEquality[C]) writeCondition(buf *strings.Builder, c *BuildContext) {
 	_ = buf.WriteByte('(')
-	c.WriteQuotedPath(buf, n.left)
+	writeQuotedPath(buf, c.Dialect(), n.left)
 	writeComparisonRight(buf, c, n.right, compareEqual)
 }
 
@@ -127,42 +130,26 @@ func writeComparisonRight(buf *strings.Builder, c *BuildContext, right any, op c
 }
 
 func compare[T Operand](left T, right any, op comparisonOp) Condition {
-	switch value := any(left).(type) {
-	case Expression:
-		return expressionComparison{
-			left:  value,
-			right: right,
-
-			op: op,
-		}
+	switch v := any(left).(type) {
+	case Column:
+		return comparePath(v, right, op)
 
 	case string:
-		if op == compareEqual {
-			return pathEquality{left: value, right: right}
-		}
+		return comparePath(v, right, op)
 
-		return pathComparison{
-			left:  value,
-			right: right,
-
-			op: op,
-		}
+	case Expression:
+		return expressionComparison{left: v, right: right, op: op}
 
 	default:
-		if op == compareEqual {
-			return pathEquality{
-				left:  reflect.ValueOf(left).String(),
-				right: right,
-			}
-		}
-
-		return pathComparison{
-			left:  reflect.ValueOf(left).String(),
-			right: right,
-
-			op: op,
-		}
+		return comparePath(reflect.ValueOf(left).String(), right, op)
 	}
+}
+
+func comparePath[C ~string](left C, right any, op comparisonOp) Condition {
+	if op == compareEqual {
+		return pathEquality[C]{left: left, right: right}
+	}
+	return pathComparison[C]{left: left, right: right, op: op}
 }
 
 // Eq compares a column path or [Expression] to a bound value or [Expression].
@@ -348,10 +335,12 @@ func inSlice[L Operand, V any](left L, not bool, values []V) Condition {
 
 // EqColumn compares two column paths for equality, treating both as references.
 // Other comparisons can use [Eq], [Gt], or [Expr].
-func EqColumn(left, right string) Condition {
+func EqColumn(left, right string) Condition { return eqColumn(left, right) }
+
+func eqColumn[L, R ~string](left L, right R) Condition {
 	return conditionWriterFunc(func(s *strings.Builder, c *BuildContext) {
-		c.WriteQuotedPath(s, left)
+		writeQuotedPath(s, c.Dialect(), left)
 		_ = s.WriteByte('=')
-		c.WriteQuotedPath(s, right)
+		writeQuotedPath(s, c.Dialect(), right)
 	})
 }

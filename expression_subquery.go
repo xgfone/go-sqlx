@@ -48,10 +48,10 @@ func NotInQuery(column string, q *SelectBuilder) Condition {
 	return inQuery(column, q, " NOT IN ")
 }
 
-func inQuery(column string, q *SelectBuilder, operator string) Condition {
+func inQuery[C ~string](column C, q *SelectBuilder, operator string) Condition {
 	query := Subquery(q)
 	return conditionWriterFunc(func(buf *strings.Builder, c *BuildContext) {
-		c.WriteQuotedPath(buf, column)
+		writeQuotedPath(buf, c.Dialect(), column)
 		_, _ = buf.WriteString(operator)
 		query.writeTo(buf, c)
 	})

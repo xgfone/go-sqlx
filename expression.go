@@ -12,6 +12,9 @@ import (
 
 type expressionKind uint8
 
+// A pointer preserves aggregate identity without a writer closure or display string.
+type columnAggregate expressionKind
+
 const (
 	plainExpression expressionKind = iota
 	defaultExpression
@@ -22,6 +25,8 @@ const (
 	aggregateExpression
 	parameterExpression
 	identifierExpression
+	columnRefExpression
+	columnPathExpression
 	countDistinctExpression
 	countExpression
 	sumExpression
@@ -60,8 +65,17 @@ func Ident(parts ...string) Expression {
 // String returns the expression's unquoted display name.
 func (e Expression) String() string {
 	s := e.sql
-	if n, ok := e.node.(*expressionIdent); ok {
+	switch n := e.node.(type) {
+	case *expressionIdent:
 		s = strings.Join(n.parts, ".")
+
+	case *columnAggregate:
+		s = Column(s).String()
+
+	case expressionKind:
+		if n == columnRefExpression || n == columnPathExpression {
+			return Column(s).String()
+		}
 	}
 	if e.isDistinct() {
 		s = "DISTINCT " + s
@@ -97,6 +111,9 @@ func (e Expression) kind() expressionKind {
 	case expressionKind:
 		return n
 
+	case *columnAggregate:
+		return expressionKind(*n)
+
 	case *expressionArgs:
 		return n.kind
 
@@ -118,12 +135,7 @@ func (e Expression) kind() expressionKind {
 }
 
 func (e Expression) function() string {
-	n, ok := e.node.(expressionKind)
-	if !ok {
-		return ""
-	}
-
-	switch n {
+	switch e.kind() {
 	case countExpression, countDistinctExpression:
 		return "COUNT"
 
@@ -147,7 +159,7 @@ func (e Expression) isDistinct() bool {
 	if n, ok := e.node.(*expressionWriter); ok {
 		return n.distinct
 	}
-	return e.node == countDistinctExpression
+	return e.kind() == countDistinctExpression
 }
 
 func (e Expression) isFiltered() bool {
@@ -165,14 +177,20 @@ func (e Expression) args() []any {
 
 func (e Expression) isCustom() bool {
 	switch e.node.(type) {
-	case *expressionWriter, *expressionValue, *expressionFunction, *CaseBuilder:
+	case *expressionWriter, *expressionValue, *expressionFunction,
+		*CaseBuilder, *columnAggregate:
 		return true
 	}
 	return e.kind() == tupleExpression
 }
 
 func (e Expression) isIdentifier() bool {
-	return e.kind() == identifierExpression
+	return e.kind() == identifierExpression || e.node == columnRefExpression
+}
+
+func (e Expression) isSingleIdentifier() bool {
+	return e.node == identifierExpression || e.node == columnRefExpression &&
+		!strings.ContainsAny(e.sql, "."+columnIdentPrefix)
 }
 
 func (e Expression) build(d Dialect) string {
@@ -182,56 +200,65 @@ func (e Expression) build(d Dialect) string {
 	if e.node == pathExpression {
 		return quotePath(d, e.sql)
 	}
-	if e.node == identifierExpression {
+	if e.isSingleIdentifier() {
 		return d.QuoteIdent(e.sql)
 	}
-	if f := e.function(); f != "" && !e.isDistinct() && !strings.Contains(e.sql, ".") {
+	if f := e.function(); f != "" && !e.isDistinct() &&
+		!strings.ContainsAny(e.sql, "."+columnIdentPrefix) {
 		return f + "(" + quotePath(d, e.sql) + ")"
 	}
 
-	var buf strings.Builder
-	size := quotedPathSize(e.sql)
-	if n, ok := e.node.(*expressionIdent); ok {
-		size = 0
-		for _, part := range n.parts {
-			size += len(part) + 3
-		}
-	}
-
-	function := e.function()
-	if function != "" {
-		size += len(function) + 2
-	}
-
+	size := e.renderSizeHint()
 	if e.isDistinct() {
 		size += len("DISTINCT ")
 	}
 
+	var buf strings.Builder
 	reserveSQL(&buf, size)
+	e.writeIdentifier(&buf, d)
+	return buf.String()
+}
 
-	if function != "" {
-		_, _ = buf.WriteString(function)
-		_ = buf.WriteByte('(')
-	}
-	if e.isDistinct() {
-		_, _ = buf.WriteString("DISTINCT ")
-	}
-
-	if n, ok := e.node.(*expressionIdent); ok {
+// Keep standalone and nested expressions on the same quoting path.
+func (e Expression) writeIdentifier(buf *strings.Builder, d Dialect) {
+	switch n := e.node.(type) {
+	case *expressionIdent:
 		for i, part := range n.parts {
 			if i > 0 {
 				_ = buf.WriteByte('.')
 			}
-			dialect.WriteIdent(&buf, d, part)
+			dialect.WriteIdent(buf, d, part)
 		}
-	} else {
-		writeQuotedPath(&buf, d, e.sql)
-	}
-	if function != "" {
-		_ = buf.WriteByte(')')
+		return
+
+	case expressionKind:
+		switch n {
+		case defaultExpression:
+			panic("DEFAULT is only valid as a direct inserted or assigned value")
+
+		case identifierExpression:
+			dialect.WriteIdent(buf, d, e.sql)
+			return
+
+		case pathExpression, columnRefExpression, columnPathExpression:
+			writePath(buf, d, e.sql, n)
+			return
+		}
 	}
 
-	return buf.String()
+	_, _ = buf.WriteString(e.function())
+	_ = buf.WriteByte('(')
+	if e.isDistinct() {
+		_, _ = buf.WriteString("DISTINCT ")
+	}
+
+	if _, ok := e.node.(*columnAggregate); ok {
+		writeQuotedPath(buf, d, Column(e.sql))
+	} else {
+		writeQuotedPath(buf, d, e.sql)
+	}
+
+	_ = buf.WriteByte(')')
 }
 
 // render and writeTo share dispatch and validation, including nested context.
@@ -284,13 +311,8 @@ func (e Expression) writeBody(buf *strings.Builder, c *BuildContext) {
 		c.writeArg(buf, n.value)
 		return
 
-	case *expressionIdent:
-		for i, part := range n.parts {
-			if i > 0 {
-				_ = buf.WriteByte('.')
-			}
-			dialect.WriteIdent(buf, c.Dialect(), part)
-		}
+	case expressionKind, *expressionIdent, *columnAggregate:
+		e.writeIdentifier(buf, c.Dialect())
 		return
 
 	case *expressionArgs:
@@ -305,31 +327,6 @@ func (e Expression) writeBody(buf *strings.Builder, c *BuildContext) {
 			writeBoundExpression(buf, c, e.sql, n.args)
 		}
 		return
-
-	case expressionKind:
-		switch n {
-		case defaultExpression:
-			panic("DEFAULT is only valid as a direct inserted or assigned value")
-
-		case identifierExpression:
-			dialect.WriteIdent(buf, c.Dialect(), e.sql)
-			return
-
-		case pathExpression:
-			writeQuotedPath(buf, c.Dialect(), e.sql)
-			return
-		}
-
-		if f := e.function(); f != "" {
-			_, _ = buf.WriteString(f)
-			_ = buf.WriteByte('(')
-			if e.isDistinct() {
-				_, _ = buf.WriteString("DISTINCT ")
-			}
-			writeQuotedPath(buf, c.Dialect(), e.sql)
-			_ = buf.WriteByte(')')
-			return
-		}
 	}
 
 	if strings.TrimSpace(e.sql) == "" {

@@ -17,7 +17,9 @@ import (
 // to one. column is the SQL mapping name, including any flattened nested prefix,
 // not the Go field name or a table-qualified path. Unknown columns, fields
 // without maxlen and invalid model metadata return errors. Compilation reads
-// no values and calls neither IsZero nor driver.Valuer.Value.
+// no values and calls neither IsZero nor driver.Valuer.Value. The mapped name
+// is one identifier, including any dots. [RuleColumn.Column] preserves that
+// boundary for queries and assignments.
 //
 // The returned rule accepts strings, defined strings, driver.Valuer values and
 // pointer chains to them, without checking Go assignability to the field type.
@@ -34,6 +36,10 @@ import (
 // assignments. Ordinary Set, Oper.Update and WithValueRule keep their existing
 // behavior; use the returned RuleColumn explicitly to apply model constraints.
 func RuleColumnFromStruct[T any](column string) (RuleColumn, error) {
+	if Column(column).hasIdentMarker() {
+		return RuleColumn{}, fmt.Errorf("sqlx: model column %q must contain no NUL", column)
+	}
+
 	meta, err := rowbind.Describe(reflect.TypeFor[T]())
 	if err != nil {
 		return RuleColumn{}, err
@@ -52,7 +58,11 @@ func RuleColumnFromStruct[T any](column string) (RuleColumn, error) {
 	if field.LimitCopyValuer {
 		copyType = field.Type
 	}
-	return Column(column).WithValueRule(structStringLimitRule{limit: *field.StringLimit, copyType: copyType}), nil
+
+	return Column(column).AsIdent().WithValueRule(structStringLimitRule{
+		limit:    *field.StringLimit,
+		copyType: copyType,
+	}), nil
 }
 
 // Keep driver conversion local to model length rules. In particular, neither
@@ -197,6 +207,12 @@ func (r structStringLimitRule) copyValuer(v reflect.Value) (any, error) {
 }
 
 func applyStructStringLimit(v reflect.Value, limit sqltype.StringLimit) (any, error) {
+	if v.Type() == columnType {
+		if prefix, name, ok := splitColumnIdent(v.String()); ok {
+			v = reflect.ValueOf(Column(prefix + name))
+		}
+	}
+
 	s, err := limit.ApplyString(v.String())
 	if err != nil {
 		return nil, err

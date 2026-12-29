@@ -10,6 +10,8 @@ import (
 )
 
 // NamedColumn identifies a selected column and optional result alias.
+// [Column.As] may encode identifier boundaries in Name. Keep the result intact
+// for [SelectBuilder.SelectNamedColumns] and use [Column.String] for display.
 type NamedColumn struct{ Name, Alias string }
 
 // ColumnProvider can supply per-instance columns. Its result is never cached.

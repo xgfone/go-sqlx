@@ -183,7 +183,7 @@ func (t ConflictTarget) writeTo(s *strings.Builder, c *BuildContext) {
 			}
 
 			// Only a single column name may omit expression parentheses.
-			if e.node == identifierExpression {
+			if e.isSingleIdentifier() {
 				e.writeTo(s, c)
 			} else {
 				_ = s.WriteByte('(')

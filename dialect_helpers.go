@@ -42,10 +42,28 @@ func quotedPathSize(name string) int {
 	return len(name) + 2*(strings.Count(name, ".")+1)
 }
 
-func writeQuotedPath(buf *strings.Builder, d Dialect, name string) {
+func writeQuotedPath[C ~string](buf *strings.Builder, d Dialect, path C) {
+	kind := pathExpression
+	if _, ok := any(path).(Column); ok {
+		kind = columnPathExpression
+	}
+	writePath(buf, d, string(path), kind)
+}
+
+// Explicit references quote a trailing "*" even when the path has no marker.
+func writePath(buf *strings.Builder, d Dialect, name string, kind expressionKind) {
 	for {
+		// Only Column may mark the remaining path as a single identifier.
+		if kind != pathExpression {
+			tail, ok := strings.CutPrefix(name, columnIdentPrefix)
+			if ok && needsIdentPrefix(tail) {
+				dialect.WriteIdent(buf, d, tail)
+				return
+			}
+		}
+
 		part, rest, more := strings.Cut(name, ".")
-		if part == "*" && !more {
+		if part == "*" && !more && kind != columnRefExpression {
 			_ = buf.WriteByte('*')
 		} else {
 			dialect.WriteIdent(buf, d, part)

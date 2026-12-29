@@ -110,9 +110,24 @@ join := UserID.Qualify("u").EqColumn(sqlx.Column("user_id").Qualify("o"))
 ```
 
 `SelectColumns` accepts `...Column`, including an expanded `[]Column`.
-`As(alias)` returns a `NamedColumn` for `SelectNamedColumns`.
-Use `Name()` with string-taking APIs and `Column()` to obtain a base column
-from a typed or rule column. Names are not validated against a database schema.
+`As(alias)` returns a `NamedColumn` for `SelectNamedColumns`. Use `Column()`
+to obtain the base column from a typed or rule column. Names are not validated
+against a database schema.
+
+Use `AsIdent()` to treat a dotted name or a literal `*` as one identifier.
+Apply `Qualify` afterwards to add a table or alias.
+
+```go
+path := sqlx.Column("a.b")
+name := path.AsIdent()
+q := sqlx.SelectColumns(path, name, name.Qualify("u"))
+// PostgreSQL renders SELECT "a"."b", "a.b", "u"."a.b"
+```
+
+Use `c.String()` or `c.Name()` for display and for binding a column name as
+text in raw SQL. `DB` forwards raw SQL arguments unchanged. Direct conversion
+with `string(c)` can expose an internal NUL marker. Pass `c` or `c.Ref()` to the
+builder to preserve [identifier boundaries](docs/sql-syntax.md#column-names-and-paths).
 
 `SelectedColumns()` returns the declared column paths, preserving qualifying
 prefixes and excluding result aliases. Expression selections return their

@@ -44,7 +44,7 @@ func (e Expression) renderSizeHint() int {
 	case *expressionValue:
 		return 2
 
-	case expressionKind:
+	case expressionKind, *columnAggregate:
 		return quotedPathSize(e.sql) + len(e.function()) + 2
 
 	default:

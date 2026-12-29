@@ -42,9 +42,8 @@ type ArithmeticOperand interface {
 //
 // See [Expr] for the dialect-independent ? and ?? template markers.
 func Set[C ~string](column C, value any) Updater {
-	name := string(column)
 	return updaterWriterFunc(func(buf *strings.Builder, c *BuildContext) {
-		writeQuotedPath(buf, c.Dialect(), name)
+		writeQuotedPath(buf, c.Dialect(), column)
 		_ = buf.WriteByte('=')
 		writeAssignment(buf, c, value)
 	})
@@ -53,29 +52,29 @@ func Set[C ~string](column C, value any) Updater {
 // Add adds a number or an [Expression] to the column's current value.
 // See [ArithmeticOperand] for column references and explicit bound values.
 func Add[C ~string, V ArithmeticOperand](column C, value V) Updater {
-	return arithmeticUpdate(string(column), "? + ?", "? + (?)", value)
+	return arithmeticUpdate(column, "? + ?", "? + (?)", value)
 }
 
 // Sub subtracts a number or an [Expression] from the column's current value.
 // See [ArithmeticOperand] for column references and explicit bound values.
 func Sub[C ~string, V ArithmeticOperand](column C, value V) Updater {
-	return arithmeticUpdate(string(column), "? - ?", "? - (?)", value)
+	return arithmeticUpdate(column, "? - ?", "? - (?)", value)
 }
 
 // Mul multiplies the column's current value by a number or an [Expression].
 // See [ArithmeticOperand] for column references and explicit bound values.
 func Mul[C ~string, V ArithmeticOperand](column C, value V) Updater {
-	return arithmeticUpdate(string(column), "? * ?", "? * (?)", value)
+	return arithmeticUpdate(column, "? * ?", "? * (?)", value)
 }
 
 // Div divides the column's current value by a number or an [Expression] using
 // SQL /. Integer division and division by zero follow the database's rules.
 // See [ArithmeticOperand] for column references and explicit bound values.
 func Div[C ~string, V ArithmeticOperand](column C, value V) Updater {
-	return arithmeticUpdate(string(column), "? / ?", "? / (?)", value)
+	return arithmeticUpdate(column, "? / ?", "? / (?)", value)
 }
 
-func arithmeticUpdate(column, scalarTemplate, expressionTemplate string, value any) Updater {
+func arithmeticUpdate[C ~string](column C, scalarTemplate, expressionTemplate string, value any) Updater {
 	template := scalarTemplate
 	if e, ok := value.(Expression); ok && e.kind() != parameterExpression {
 		// Treat the whole expression as one operand, including for subtraction

@@ -9,15 +9,18 @@ import (
 	"fmt"
 )
 
-// RuleColumn pairs a column with a reusable value rule. [RuleColumn.Set] and
-// [RuleColumn.InsertValue] apply the rule immediately and retain only its result
-// or error. Value preprocessing and template limits follow [RuleColumn.Apply].
-// [SQLBuilder.Build], [InsertBuilder.Compile], [UpdateBuilder.Compile],
-// [StatementTemplate.Bind] and execution never reapply it. Use [RuleColumn.Name]
-// or [RuleColumn.Column] to reuse this definition in queries; reading the column
-// does not apply the rule. Raw paths, ordinary [Column] assignments and struct
-// inserts do not use it. [RuleColumnFromStruct] derives an explicit rule from
-// struct tags. A zero [RuleColumn] has no rule and rejects non-nil data.
+// RuleColumn pairs a column with a reusable value rule.
+//
+// [RuleColumn.Set] and [RuleColumn.InsertValue] apply the rule immediately
+// and retain only its result or error. Value preprocessing and template limits
+// follow [RuleColumn.Apply]. [SQLBuilder.Build], [InsertBuilder.Compile],
+// [UpdateBuilder.Compile], [StatementTemplate.Bind] and execution never
+// reapply it.
+//
+// Use [RuleColumn.Column] to reuse this definition in queries without applying
+// the rule. Raw paths, ordinary [Column] assignments and struct inserts do not
+// use it. [RuleColumnFromStruct] derives an explicit rule from struct tags.
+// A zero [RuleColumn] has no rule and rejects non-nil data.
 type RuleColumn struct {
 	column Column
 	rule   ValueRule
@@ -29,8 +32,11 @@ func (c Column) WithValueRule(rule ValueRule) RuleColumn {
 	return RuleColumn{column: c, rule: rule}
 }
 
-// Name returns the unquoted column path for string-taking APIs such as [Select].
+// Name returns the unquoted display name, following [Column.Name].
 func (c RuleColumn) Name() string { return c.column.Name() }
+
+// String returns the unquoted display name without applying the rule.
+func (c RuleColumn) String() string { return c.Name() }
 
 // Column returns the underlying column for selection, comparisons and sorting.
 // The returned value has no value rule; c is unchanged.
@@ -64,6 +70,9 @@ func (c RuleColumn) apply(value any) (any, error) {
 	}
 
 	switch v := value.(type) {
+	case Column, *Column:
+		value = columnData(v)
+
 	case Expression:
 		if n, ok := v.node.(*expressionValue); ok {
 			return c.apply(n.value)
@@ -113,6 +122,7 @@ func (c RuleColumn) Set(value any) Updater {
 	if err != nil {
 		return UpdaterWriterFunc(func(*SQLWriter) (bool, error) { return false, err })
 	}
+
 	return c.column.Set(value)
 }
 

@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 )
@@ -15,9 +16,11 @@ import (
 // Param declares a runtime value slot in a [StatementTemplate] through
 // [SelectBuilder.Compile], [InsertBuilder.Compile], [UpdateBuilder.Compile]
 // or [DeleteBuilder.Compile].
-// Used indexes must be contiguous from zero; repeated indexes share an input
-// value, not necessarily a driver placeholder. Ordinary [SQLBuilder.Build]
-// or builder execution with an unbound [Param] fails.
+//
+// A template accepts up to [math.MaxInt32] distinct slots indexed consecutively
+// from zero. Repeated indexes share an input value but may use different driver
+// placeholders. Ordinary [SQLBuilder.Build] or builder execution with an unbound
+// [Param] fails.
 //
 // A [Param] changes data, never SQL structure. [Eq]("id", [Param](0)) compiles an
 // equality even when its runtime value is nil; use [IsNull] or an explicit
@@ -37,6 +40,9 @@ func Param(index int) Expression {
 }
 
 type templateParam int
+
+// Fixed *Column arguments share the binding list without consuming a Param slot.
+const fixedColumnPointer = -1
 
 type templateBinding struct {
 	position int
@@ -68,9 +74,10 @@ type StatementTemplate struct {
 	args         []any
 	bindings     []templateBinding
 	config       *BindConfig
-	paramCount   int
-	capacityHint int
+	paramCount   int32
+	capacityHint int16
 	returnsRows  bool
+	fixedColumns bool
 }
 
 // Compile freezes this SELECT's SQL shape and positive LIMIT capacity hint.
@@ -81,9 +88,9 @@ func (b *SelectBuilder) Compile() (*StatementTemplate, error) {
 		return nil, errors.New("sqlx: nil SELECT builder")
 	}
 
-	hint := 0
+	var hint int16
 	if b.hasLimit && b.limit > 0 {
-		hint = int(min(b.limit, maxLimitRowsCapacity))
+		hint = int16(min(b.limit, maxLimitRowsCapacity))
 	}
 	return b.compileStatement(b, true, hint)
 }
@@ -120,15 +127,15 @@ func (b *DeleteBuilder) Compile() (*StatementTemplate, error) {
 	return b.compileStatement(b, len(b.returning) > 0, 0)
 }
 
-func (b *builderBase) compileStatement(s statementWriter, returnsRows bool, hint int) (*StatementTemplate, error) {
-	sql, c, err := b.renderStatement(s, true)
+func (b *builderBase) compileStatement(s statementWriter, returnsRows bool, hint int16) (*StatementTemplate, error) {
+	query, c, err := b.renderStatement(s, true)
 	if err != nil {
 		return nil, err
 	}
 	defer releaseBuildContext(c)
 
 	q := &StatementTemplate{
-		sql:          sql,
+		sql:          query,
 		dialect:      c.dialect,
 		returnsRows:  returnsRows,
 		capacityHint: hint,
@@ -140,24 +147,44 @@ func (b *builderBase) compileStatement(s statementWriter, returnsRows bool, hint
 	// Bound validation storage by actual argument count, not a user-supplied
 	// Param index. Even MaxInt must produce an error rather than a huge reserve.
 	seen := make([]bool, len(q.args))
+	var paramCount int
 	for position, arg := range q.args {
-		if index, ok := arg.(templateParam); ok {
+		if named, ok := arg.(sql.NamedArg); ok {
+			arg = named.Value
+		}
+
+		switch index := arg.(type) {
+		case *Column:
+			if index != nil {
+				q.fixedColumns = true
+				q.bindings = append(q.bindings, templateBinding{
+					position: position,
+					param:    fixedColumnPointer,
+				})
+			}
+
+		case templateParam:
 			if int(index) >= len(seen) {
 				return nil, fmt.Errorf("sqlx: Param(%d) leaves missing parameter slots", index)
 			}
 
 			seen[index] = true
-			q.paramCount = max(q.paramCount, int(index)+1)
+			paramCount = max(paramCount, int(index)+1)
 			q.bindings = append(q.bindings, templateBinding{position, int(index)})
 			q.args[position] = nil
 		}
 	}
 
-	for index, used := range seen[:q.paramCount] {
+	for index, used := range seen[:paramCount] {
 		if !used {
 			return nil, fmt.Errorf("sqlx: missing Param(%d)", index)
 		}
 	}
+
+	if paramCount > math.MaxInt32 {
+		return nil, errors.New("sqlx: too many statement template parameters")
+	}
+	q.paramCount = int32(paramCount)
 
 	if b.bconfig != nil {
 		config := *b.bconfig
@@ -174,44 +201,61 @@ func (b *builderBase) compileStatement(s statementWriter, returnsRows bool, hint
 // argument retained by Apply remains unsupported as an input, even with an empty name.
 // Driver-specific value validation and [driver.Valuer.Value] remain execution-time work.
 func (q *StatementTemplate) Bind(params ...any) (string, []any, error) {
-	if err := q.validateParams(params); err != nil {
+	hasColumns, err := q.validateParams(params)
+	if err != nil {
 		return "", nil, err
 	}
 
 	args := slices.Clone(q.args)
-	q.fillArgs(args, params)
+	q.fillArgs(args, params, hasColumns)
 	return q.sql, args, nil
 }
 
-func (q *StatementTemplate) validateParams(params []any) error {
+// Detect column values during validation so ordinary bindings only copy slots.
+func (q *StatementTemplate) validateParams(params []any) (bool, error) {
 	if q == nil || q.sql == "" {
-		return errors.New("sqlx: uncompiled statement template")
+		return false, errors.New("sqlx: uncompiled statement template")
 	}
-	if len(params) != q.paramCount {
-		return fmt.Errorf("sqlx: statement template expects %d parameters, got %d", q.paramCount, len(params))
+	if want := int(q.paramCount); len(params) != want {
+		return false, fmt.Errorf("sqlx: statement template expects %d parameters, got %d", want, len(params))
 	}
+	hasColumns := q.fixedColumns
 	for i, value := range params {
 		switch value.(type) {
+		case Column, *Column:
+			hasColumns = true
+
 		case Expression, SQLBuilder, sql.NamedArg:
-			return fmt.Errorf("sqlx: Param(%d) requires a data value, got %T", i, value)
+			return false, fmt.Errorf("sqlx: Param(%d) requires a data value, got %T", i, value)
 		}
 	}
-	return nil
+	return hasColumns, nil
 }
 
-func (q *StatementTemplate) fillArgs(args, params []any) {
+func (q *StatementTemplate) fillArgs(args, params []any, hasColumns bool) {
+	if !hasColumns {
+		for _, binding := range q.bindings {
+			args[binding.position] = params[binding.param]
+		}
+		return
+	}
+
 	for _, binding := range q.bindings {
-		args[binding.position] = params[binding.param]
+		value := args[binding.position]
+		if binding.param != fixedColumnPointer {
+			value = params[binding.param]
+		}
+		args[binding.position] = columnData(value)
 	}
 }
 
 // Execution borrows the existing bounded argument pool, never a mutable
 // template-owned buffer. All constant and runtime references are cleared by
 // releaseBuildContext, including when an executor fails or panics.
-func (q *StatementTemplate) borrowArgs(params []any) *BuildContext {
+func (q *StatementTemplate) borrowArgs(params []any, hasColumns bool) *BuildContext {
 	c := acquireBuildContext(q.dialect)
 	c.args = append(c.args, q.args...)
-	q.fillArgs(c.args, params)
+	q.fillArgs(c.args, params, hasColumns)
 	return c
 }
 
@@ -254,7 +298,9 @@ func (q *StatementTemplate) QueryRowsContext(ctx context.Context, db *DB, params
 	if q != nil && q.config != nil {
 		config = *q.config
 	}
-	if err := q.validateParams(params); err != nil {
+
+	hasColumns, err := q.validateParams(params)
+	if err != nil {
 		return config.rows(nil, nil, err)
 	}
 	if !q.returnsRows {
@@ -264,11 +310,11 @@ func (q *StatementTemplate) QueryRowsContext(ctx context.Context, db *DB, params
 		return config.rows(nil, nil, err)
 	}
 
-	c := q.borrowArgs(params)
+	c := q.borrowArgs(params, hasColumns)
 	defer releaseBuildContext(c)
 
 	r := config.rows(db.queryRowsContext(ctx, q.sql, c.argsView()...))
-	r.capacityHint = q.capacityHint
+	r.capacityHint = int(q.capacityHint)
 	return r
 }
 
@@ -277,7 +323,8 @@ func (q *StatementTemplate) QueryRowsContext(ctx context.Context, db *DB, params
 // [StatementTemplate.QueryRowsContext] for dialect rules;
 // the executor borrows the argument slice only until this call returns.
 func (q *StatementTemplate) ExecContext(ctx context.Context, db *DB, params ...any) (sql.Result, error) {
-	if err := q.validateParams(params); err != nil {
+	hasColumns, err := q.validateParams(params)
+	if err != nil {
 		return nil, err
 	}
 	if q.returnsRows {
@@ -287,7 +334,7 @@ func (q *StatementTemplate) ExecContext(ctx context.Context, db *DB, params ...a
 		return nil, err
 	}
 
-	c := q.borrowArgs(params)
+	c := q.borrowArgs(params, hasColumns)
 	defer releaseBuildContext(c)
 	return db.ExecContext(ctx, q.sql, c.argsView()...)
 }

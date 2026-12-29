@@ -79,6 +79,34 @@ func TestRuleColumnFromStructMappingAndStrings(t *testing.T) {
 		`UPDATE "items" SET "title"=$1`, "abc")
 }
 
+func TestRuleColumnFromStructLiteralName(t *testing.T) {
+	type record struct {
+		Name string `sql:"literal.name,maxlen=3"`
+	}
+
+	name := mustRuleColumnFromStruct[record](t, "literal.name")
+	literal := Column("literal.name").AsIdent().WithValueRule(sqltype.StringLimit{Max: 3})
+	for _, rule := range []RuleColumn{name, literal} {
+		if rule.Name() != "literal.name" || rule.Column() != literal.Column() {
+			t.Fatal(rule)
+		}
+
+		checkSQL(t, SelectColumns(rule.Column()).SetDialect(dialect.Postgres), `SELECT "literal.name"`)
+		checkSQL(t, Insert().Into("items").Row(rule.InsertValue("one")).SetDialect(dialect.Postgres),
+			`INSERT INTO "items" ("literal.name") VALUES ($1)`, "one")
+		checkSQL(t, Update().Table("items").Set(rule.Set("two")).SetDialect(dialect.Postgres),
+			`UPDATE "items" SET "literal.name"=$1`, "two")
+		if _, err := rule.Apply("long"); err == nil ||
+			!strings.Contains(err.Error(), `column "literal.name"`) {
+			t.Fatal(err)
+		}
+	}
+
+	path := Column("literal.name").WithValueRule(sqltype.StringLimit{Max: 3})
+	checkSQL(t, Update().Table("literal").Set(path.Set("two")).SetDialect(dialect.MySQL),
+		"UPDATE `literal` SET `literal`.`name`=?", "two")
+}
+
 func TestRuleColumnFromStructLookupErrors(t *testing.T) {
 	type record struct {
 		Name    string `sql:"name,maxlen=2"`

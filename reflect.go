@@ -54,16 +54,23 @@ func isNil(v any) bool {
 	return value.Kind() == reflect.Pointer && value.IsNil()
 }
 
-func isZero(v reflect.Value) bool {
+func isZero(v reflect.Value, limitValuer bool) bool {
 	if v.IsZero() {
 		return true
 	}
 
-	if i, ok := v.Interface().(interface{ IsZero() bool }); ok {
-		return i.IsZero()
+	z, ok := v.Interface().(interface{ IsZero() bool })
+	if !ok {
+		return false
 	}
 
-	return false
+	// A typed nil in a length-limited Valuer interface binds NULL. Otherwise
+	// a pointer-only IsZero can opt into omission, but a value method would panic.
+	if isNil(z) && (limitValuer || reflect.TypeOf(z).Elem().Implements(insertZeroType)) {
+		return false
+	}
+
+	return z.IsZero()
 }
 
 func gettype(v any) string {

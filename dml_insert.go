@@ -27,6 +27,9 @@ type ColumnValue struct {
 // for [InsertBuilder.Row]. Strings, [Column] and other defined string types are
 // accepted.
 func NewColumnValue[C ~string](column C, value any) ColumnValue {
+	if c, ok := any(column).(Column); ok {
+		return ColumnValue{Column: c.Name(), Value: value}
+	}
 	return ColumnValue{Column: string(column), Value: value}
 }
 

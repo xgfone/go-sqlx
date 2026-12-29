@@ -59,6 +59,9 @@ func TestConflictExpressionIdentifierParentheses(t *testing.T) {
 		{Ident("id"), `"id"`},
 		{Ident("t.id"), `"t.id"`},
 		{Ident("t", "id"), `("t"."id")`},
+		{Column("id").Ref(), `"id"`},
+		{Column("t.id").Ref(), `("t"."id")`},
+		{Column("t.id").AsIdent().Ref(), `("t.id")`},
 		{Func("lower", Ident("name")), `(lower("name"))`},
 	} {
 		checkSQL(t, Insert().Into("t").Columns("id").Values(1).

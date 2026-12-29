@@ -187,6 +187,78 @@ func TestInsertValuerLimitsNullAndOmission(t *testing.T) {
 	}
 }
 
+func TestInsertValuerTypedNilWithOmission(t *testing.T) {
+	type record struct {
+		Text   driver.Valuer `sql:"text,maxlen=3,omitempty"`
+		Object driver.Valuer `sql:"object,maxlen=3,omitzero"`
+		Absent driver.Valuer `sql:"absent,maxlen=3,omitempty"`
+		Empty  driver.Valuer `sql:"empty,maxlen=3,omitzero"`
+	}
+
+	model := record{
+		Text:   (*sqltype.Strings)(nil),
+		Object: (*sqltype.JSONMap[int])(nil),
+		Empty:  sqltype.Strings{},
+	}
+	for _, mode := range []string{"Struct", "Structs", "Plan"} {
+		t.Run(mode, func(t *testing.T) {
+			b, err := lengthTestInsert(mode, model)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			want := `INSERT INTO "items" ("text", "object", "absent", "empty") VALUES ($1, $2, DEFAULT, DEFAULT)`
+			if mode == "Struct" {
+				want = `INSERT INTO "items" ("text", "object") VALUES ($1, $2)`
+			}
+			checkSQL(t, b, want, nil, nil)
+
+			b, err = lengthTestInsert(mode, model, "text", "object", "absent", "empty")
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkSQL(t, b, `INSERT INTO "items" ("text", "object", "absent", "empty") VALUES ($1, $2, $3, $4)`,
+				nil, nil, nil, "")
+		})
+	}
+}
+
+type optionalInsertText struct{ sql.NullString }
+
+func (v *optionalInsertText) IsZero() bool { return v == nil || !v.Valid }
+
+func TestInsertValuerTypedNilPointerIsZero(t *testing.T) {
+	type record struct {
+		Label   driver.Valuer `sql:"label,omitempty"`
+		Limited driver.Valuer `sql:"limited,maxlen=3,omitempty"`
+		Text    driver.Valuer `sql:"text,omitzero"`
+	}
+
+	var label *optionalInsertText
+	var text *sqltype.Strings
+	model := record{Label: label, Limited: label, Text: text}
+	for _, mode := range []string{"Struct", "Structs", "Plan"} {
+		t.Run(mode, func(t *testing.T) {
+			b, err := lengthTestInsert(mode, model)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			want := `INSERT INTO "items" ("label", "limited", "text") VALUES (DEFAULT, $1, $2)`
+			if mode == "Struct" {
+				want = `INSERT INTO "items" ("limited", "text") VALUES ($1, $2)`
+			}
+			checkSQL(t, b, want, nil, text)
+
+			b, err = lengthTestInsert(mode, model, "label")
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkSQL(t, b, `INSERT INTO "items" ("label") VALUES ($1)`, label)
+		})
+	}
+}
+
 func TestInsertValuerLimitPlanRollbackAndProjection(t *testing.T) {
 	type record struct {
 		ID    int

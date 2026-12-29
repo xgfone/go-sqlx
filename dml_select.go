@@ -47,13 +47,15 @@ type SelectBuilder struct {
 func Select(columns ...string) *SelectBuilder { return new(SelectBuilder).Select(columns...) }
 
 // SelectColumns creates a query selecting reusable column paths.
-func SelectColumns(columns ...Column) *SelectBuilder { return Select().SelectColumns(columns...) }
+func SelectColumns(columns ...Column) *SelectBuilder {
+	return new(SelectBuilder).SelectColumns(columns...)
+}
 
 func (db *DB) Select(columns ...string) *SelectBuilder { return Select(columns...).SetDB(db) }
 
 // SelectColumns creates a column query bound to db.
 func (db *DB) SelectColumns(columns ...Column) *SelectBuilder {
-	return db.Select().SelectColumns(columns...)
+	return SelectColumns(columns...).SetDB(db)
 }
 
 func (b *SelectBuilder) Select(columns ...string) *SelectBuilder {
@@ -65,10 +67,26 @@ func (b *SelectBuilder) Select(columns ...string) *SelectBuilder {
 
 // SelectColumns appends reusable column paths to the selection.
 func (b *SelectBuilder) SelectColumns(columns ...Column) *SelectBuilder {
-	for _, column := range columns {
-		b.columns = append(b.columns, selectedColumn{Column: string(column)})
+	dst := b.appendColumns(len(columns))
+	for i, column := range columns {
+		dst[i].setPath(column)
 	}
 	return b
+}
+
+// Reserve zeroed slots in one append so ordinary paths only need a string store.
+func (b *SelectBuilder) appendColumns(n int) []selectedColumn {
+	start := len(b.columns)
+	b.columns = append(b.columns, make([]selectedColumn, n)...)
+	return b.columns[start:]
+}
+
+func (c *selectedColumn) setPath(column Column) {
+	if column.hasIdentMarker() {
+		c.Expr = new(column.Ref())
+	} else {
+		c.Column = string(column)
+	}
 }
 
 func (b *SelectBuilder) SelectAlias(column, alias string) *SelectBuilder {
@@ -79,20 +97,22 @@ func (b *SelectBuilder) SelectAlias(column, alias string) *SelectBuilder {
 func (b *SelectBuilder) SelectExpr(exprs ...Expression) *SelectBuilder {
 	for i := range exprs {
 		e := exprs[i]
-		b.columns = append(b.columns, selectedColumn{Column: e.String(), Expr: &e})
+		b.columns = append(b.columns, selectedColumn{Expr: &e})
 	}
 	return b
 }
 
 func (b *SelectBuilder) SelectExprAlias(e Expression, alias string) *SelectBuilder {
-	b.columns = append(b.columns, selectedColumn{Column: e.String(), Alias: alias, Expr: &e})
+	b.columns = append(b.columns, selectedColumn{Alias: alias, Expr: &e})
 	return b
 }
 
 // SelectNamedColumns appends column paths with optional result aliases.
 func (b *SelectBuilder) SelectNamedColumns(cols ...NamedColumn) *SelectBuilder {
-	for _, c := range cols {
-		b.SelectAlias(c.Name, c.Alias)
+	dst := b.appendColumns(len(cols))
+	for i, c := range cols {
+		dst[i].setPath(Column(c.Name))
+		dst[i].Alias = c.Alias
 	}
 	return b
 }
@@ -232,9 +252,19 @@ func (b *SelectBuilder) SelectedNames() []string {
 	for i, c := range b.columns {
 		if c.Alias != "" {
 			out[i] = c.Alias
-		} else {
-			out[i] = extractName(c.Column)
+			continue
 		}
+
+		if c.Expr != nil && c.Expr.node == columnRefExpression {
+			if _, name, ok := splitColumnIdent(c.Expr.sql); ok {
+				out[i] = name
+			} else {
+				out[i] = extractName(c.Expr.sql)
+			}
+			continue
+		}
+
+		out[i] = extractName(c.displayName())
 	}
 	return out
 }
@@ -247,9 +277,16 @@ func (b *SelectBuilder) SelectedNames() []string {
 func (b *SelectBuilder) SelectedColumns() []string {
 	out := make([]string, len(b.columns))
 	for i, c := range b.columns {
-		out[i] = c.Column
+		out[i] = c.displayName()
 	}
 	return out
+}
+
+func (c selectedColumn) displayName() string {
+	if c.Expr != nil && c.Column == "" {
+		return c.Expr.String()
+	}
+	return c.Column
 }
 
 func extractName(s string) string {

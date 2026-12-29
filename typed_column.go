@@ -24,11 +24,17 @@ type TypedColumn[T any] struct {
 // inferred when only T is specified. It does not inspect a model or the database.
 // Existing columns can also use [Column.Typed].
 func NewTypedColumn[T any, C ~string](column C) TypedColumn[T] {
+	if _, ok := any(column).(Column); !ok && Column(column).hasIdentMarker() {
+		return TypedColumn[T]{column: invalidColumn}
+	}
 	return TypedColumn[T]{column: Column(column)}
 }
 
-// Name returns the unquoted column path for string-taking APIs.
+// Name returns the unquoted display name, following [Column.Name].
 func (c TypedColumn[T]) Name() string { return c.column.Name() }
+
+// String returns the unquoted display name, following [Column.String].
+func (c TypedColumn[T]) String() string { return c.Name() }
 
 // Column returns the underlying column, explicitly leaving typed operations.
 // The returned value carries neither T nor a value rule.

@@ -9,6 +9,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -140,6 +141,88 @@ func TestTemplateNullAndNamedParameters(t *testing.T) {
 	}
 }
 
+func TestTemplateColumnSlots(t *testing.T) {
+	q := mustCompileTemplate(t, Select().SelectExpr(Param(0), Param(1), Param(0)))
+	c := Column("a.b").AsIdent().Qualify("u")
+	plain := Column("u.a.b")
+	for _, tc := range []struct{ arg, want any }{
+		{7, 7},
+		{&c, &plain},
+		{"\x00a.b", "\x00a.b"},
+		{c, plain},
+		{nil, nil},
+	} {
+		_, args, err := q.Bind(tc.arg, "fixed")
+		if err != nil || !reflect.DeepEqual(args, []any{tc.want, "fixed", tc.want}) {
+			t.Fatalf("binding %T returned %#v, %v", tc.arg, args, err)
+		}
+	}
+	if _, _, err := q.Bind(&c, Ident("id")); err == nil {
+		t.Fatal("accepted an expression after a column argument")
+	}
+}
+
+func TestTemplateFixedColumnPointers(t *testing.T) {
+	ctx := t.Context()
+	db := openSQLiteTestDB(t)
+	_, err := db.ExecContext(ctx, "CREATE TABLE t (a TEXT, b TEXT, id INTEGER)")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a, b := Column("a.b"), Column("a.b").AsIdent()
+	q := mustCompileTemplate(t, db.Insert().Into("t").Columns("a", "b", "id").
+		Values(&a, sql.Named("v", &b), Param(0)))
+	for id, c := range []Column{Column("x.y").AsIdent(), "plain", Column("*").AsIdent().Qualify("u")} {
+		a, b = c, c
+		plain := Column(c.String())
+		want := []any{&plain, sql.Named("v", &plain), id}
+		_, args, err := q.Bind(id)
+		if err != nil || !reflect.DeepEqual(args, want) {
+			t.Errorf("Bind(%d) = %#v, %v", id, args, err)
+		}
+
+		// Check the named binding before adapting it to the positional SQLite test driver.
+		runner := db.WithExecutor(templateTestExecutor{
+			exec: func(ctx context.Context, query string, args ...any) (sql.Result, error) {
+				if !strings.Contains(query, "@v") || !reflect.DeepEqual(args, want) {
+					t.Fatalf("ExecContext(%d) = %q %#v", id, query, args)
+				}
+				query = strings.Replace(query, "@v", "?", 1)
+				return db.ExecContext(ctx, query, args[0], args[1].(sql.NamedArg).Value, args[2])
+			},
+		})
+		if _, err := q.ExecContext(ctx, runner, id); err != nil {
+			t.Fatal(err)
+		}
+
+		var left, right string
+		err = db.QueryRowContext(ctx, "SELECT a, b FROM t WHERE id=?", id).Scan(&left, &right)
+		if err != nil || left != c.String() || right != c.String() || a != c || b != c {
+			t.Fatalf("row %d: got %q, %q, %v; want %q", id, left, right, err, c.String())
+		}
+	}
+}
+
+func TestTemplateNamedColumnPointerReuse(t *testing.T) {
+	plain := Column("a.b")
+	marked := plain.AsIdent()
+	b := Select().SelectExpr(Value(sql.Named("v", &marked)), Value(sql.Named("v", &plain))).
+		SetDialect(dialect.SQLite)
+	q := mustCompileTemplate(t, b)
+	plain = "x.y"
+	if _, err := b.Compile(); err == nil {
+		t.Fatal("accepted conflicting values for the same name")
+	}
+
+	marked = plain.AsIdent()
+	s, args, err := q.Bind()
+	if err != nil || s != "SELECT @v, @v" ||
+		!reflect.DeepEqual(args, []any{sql.Named("v", &plain)}) {
+		t.Fatal(s, args, err)
+	}
+}
+
 func TestTemplateDefaultAndLexicalRules(t *testing.T) {
 	for _, d := range []Dialect{dialect.MySQL, dialect.Postgres} {
 		makeQuery := func(value any) *InsertBuilder {
@@ -186,6 +269,36 @@ func TestTemplateDefaultAndLexicalRules(t *testing.T) {
 	_, err = Insert().Into("t").Values(Param(0)).Returning("id").SetDialect(dialect.MySQL).Compile()
 	if err == nil {
 		t.Fatal("unsupported RETURNING accepted")
+	}
+}
+
+func TestTemplateSize(t *testing.T) {
+	if size := reflect.TypeFor[StatementTemplate]().Size(); size > 96 {
+		t.Fatalf("StatementTemplate occupies %d bytes, want at most 96", size)
+	}
+}
+
+func TestTemplateLargeParamIndexes(t *testing.T) {
+	const count = 1 << 16
+	slots := make([]any, count)
+	for i := range slots {
+		slots[i] = Param(i)
+	}
+
+	q := mustCompileTemplate(t, Select("id").Where(In("id", slots...)))
+	clear(slots)
+	slots[count-1] = 42
+	_, args, err := q.Bind(slots...)
+	if err != nil || len(args) != count || args[count-1] != 42 {
+		t.Fatalf("binding %d parameters returned %d arguments, %v", count, len(args), err)
+	}
+
+	if math.MaxInt > math.MaxInt32 {
+		// Narrowing the index before validation would turn it into Param(0).
+		index := int64(1) << 32
+		if _, err := Select().SelectExpr(Param(int(index))).Compile(); err == nil {
+			t.Fatal("accepted a truncated parameter index")
+		}
 	}
 }
 
@@ -387,7 +500,7 @@ func TestTemplateCapacityAndResultSets(t *testing.T) {
 			f.values = append(f.values, []driver.Value{int64(i)})
 		}
 		db := bindTestDB(t, f)
-		q := mustCompileTemplate(t, db.Select("id").Limit(1000))
+		q := mustCompileTemplate(t, db.Select("id").Limit(math.MaxInt64))
 
 		var got []int64
 		if err := q.QueryRowsContext(ctx, db).Bind(&got); err != nil || len(got) != n {

@@ -60,7 +60,7 @@ func (b *InsertBuilder) appendStruct(s any) {
 				panic(e)
 			}
 
-			if f.IgnoreZero && (!fv.IsValid() || isZero(fv)) {
+			if f.IgnoreZero && (!fv.IsValid() || isZero(fv, f.LimitValuer)) {
 				continue
 			}
 

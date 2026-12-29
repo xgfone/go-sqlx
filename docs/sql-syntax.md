@@ -12,6 +12,52 @@ objects remain shared. Values are bound; strings in column/table APIs are
 identifier paths. In expression arguments, strings are data: use `Ident` for
 column references.
 
+## Column names and paths
+
+`Column("a.b")` names a path. `Column("a.b").AsIdent()` names a single column
+whose name contains a dot. It returns another `Column` and can be called repeatedly.
+`Column("*").AsIdent()` selects a column named `*`. Use `Ident(parts...)` to
+specify multiple components that each contain dots.
+
+```go
+name := sqlx.Column("a.b").AsIdent()
+ref := name.Qualify("u") // "u"."a.b"
+q := sqlx.SelectColumns(ref).FromAlias("items", "u").Where(ref.Eq("one"))
+update := sqlx.Update().Table("items").Set(name.Set("two"))
+insert := sqlx.Insert().Into("items").Row(name.InsertValue("one"))
+```
+
+`AsIdent` covers the entire name at the time of the call. Apply `Qualify`
+afterwards to keep qualifiers separate. INSERT column lists always take
+unqualified names. Both `Column("a.b").InsertValue(v)` and `name.InsertValue(v)`
+insert into the single column `"a.b"`.
+
+For logs and text output, use `c.String()` or `c.Name()`. Both return the
+unquoted name, including qualifiers, and omit the internal NUL marker. Avoid
+`string(c)` and direct JSON serialization of a marked column. Both can expose
+the marker. Serialize `c.String()` for display. Keep `c` or use `c.Ref()` to
+build SQL, since passing the display text to a path API such as `Select`
+interprets dots as separators again. NUL is reserved for internal use and
+cannot be part of an identifier.
+
+Builders and statement templates bind a `Column` or `*Column` passed as data
+by its unquoted name. For example, `label.Set(name)` binds the text `a.b`,
+while `label.Set(name.Ref())` reads the column `"a.b"`. This also applies to
+the value in `sql.NamedArg` and to `RuleColumn.Apply`. Ordinary strings retain
+their bytes.
+
+For other pointer types such as `**Column`, `*any` or a defined pointer type
+like `type Ptr *Column`, pass `name.String()` explicitly. These pointers can
+carry the internal marker through to the driver.
+
+For raw SQL, `DB` forwards arguments unchanged to its `Executor`. Pass
+`name.String()` explicitly to bind the name as text, just as with `database/sql`
+or standalone text processing.
+
+`TypedColumn` and `RuleColumn` also display the unquoted name. The `Name` field
+returned by `c.As(alias)` can contain the internal marker. Pass the whole
+`NamedColumn` to `SelectNamedColumns` to preserve its meaning.
+
 ## Conditions and expressions
 
 `Eq`, `Ne`, `Gt`, `Ge`, `Lt`, `Le`, `Between`, `NotBetween`, `Like`, `NotLike`,
@@ -165,6 +211,11 @@ from a struct field's `sql` tag. Lookup uses the mapped column name (`name`, or
 pointer chains. Missing columns, missing `maxlen` and invalid model metadata
 return errors; no model instance or database schema lookup is needed.
 
+The returned rule treats the mapped name as one identifier in queries and
+writes. For a field mapped to `literal.name`, its `Column()` returns the
+equivalent of `Column("literal.name").AsIdent()`. For a manually defined rule,
+use `Column("literal.name").AsIdent().WithValueRule(rule)` for the same behavior.
+
 ```go
 type User struct {
     Name string                  `sql:"name,maxlen=64"`
@@ -211,6 +262,12 @@ per-input encoded results after processing them into destination builders/assign
 SQLite split-batch rendering/execution and compiled statement execution reuse
 those same snapshots. A new extraction or assignment runs the rule again;
 untagged and pass-through Valuers retain execution-time conversion on each call.
+
+For a `driver.Valuer` interface field with `maxlen` and `omitempty` or `omitzero`,
+implicit inserts use the database default for a nil interface. An interface
+holding a typed nil pointer binds SQL NULL without calling `IsZero` or `Value`.
+Without `maxlen`, a pointer-only `IsZero` method can still request the default
+for a typed nil pointer. It must handle a nil receiver.
 
 The existing model metadata cache records Valuer capability and a flag for value
 fields whose pointer alone implements Valuer. Such fields make one independent
